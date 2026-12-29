@@ -105,7 +105,9 @@ Photo review for the apartment search. It uses its own Google Sheet and leaves t
 https://mu545hi.github.io/plucky-arbiter/?apartments=1
 ```
 
-`index.html` signs you in, then loads `apartments.js`. Photos load straight from Zillow.
+It's the photo review's own screen: the same swipes, taps, filmstrip, bottom bar, "mark seen as normal"
+and keys. `apartments.js` only replaces what differs (which sheet, the marks, the scores, the details).
+Photos load straight from Zillow.
 
 | Tab | Who writes it | What it holds |
 |---|---|---|
@@ -114,14 +116,16 @@ https://mu545hi.github.io/plucky-arbiter/?apartments=1
 | `RENTALS_PHOTOS` | the search; this page adds photos and sets `Plan` | `Plan` is what a photo's marks count for: blank = the whole building, a Plan ID, or `?` = one plan, not known which |
 | `RENTALS_MARKS` | this page (append-only) | `Reviewer, Photo Key, Mark, At`; the last row for a photo wins |
 
-- Marks are like, normal, weak dislike and strong dislike. A strong dislike sets the Photo Term to 0
-  and a weak one to 0.7 (both set in the sheet's Criteria tab). The sheet does the maths; the page
-  re-reads the scores after each save.
+- Marks are like, normal, weak dislike and strong dislike. Tapping the middle of the photo cycles
+  like → weak → strong → clear; keys `1` `2` `3` `0`. A strong dislike sets the Photo Term to 0 and a
+  weak one to 0.7 (both set in the sheet's Criteria tab). The sheet does the maths; the page re-reads
+  the scores after each save.
+- The line under the photo shows the building, its transit score, the room, and what the photo's marks
+  count for. A strong dislike takes that plan's (or building's) other photos out of the round.
 - Marks on a `?` photo are kept but don't change a score until you choose a plan or the whole building.
 - **Add photos:** open a listing's gallery on Zillow, scroll to the end and tap a saved bookmark that
-  copies the photo links, then paste them. Setup is in the Add photos window. It only reads a page
-  you have open. A photo captioned with a plan's name ("B5 One Bedroom") is given that plan.
-- In the enlarged view: `1`–`4` mark, `←` `→` or swipe for the next photo.
+  copies the photo links, then paste them. On a phone the button is behind ⓘ. Bookmark setup is in its
+  window. The bookmark only reads a page you have open. A photo captioned with a plan's name ("B5 One Bedroom") is given that plan.
 
 `node tests/apartments_page.test.mjs` checks it against a mocked Sheets API. `tests/photo_embed.html?u=<address>`
 shows whether a photo host allows its photos on another site.

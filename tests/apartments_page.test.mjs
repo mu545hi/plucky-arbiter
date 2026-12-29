@@ -1,7 +1,8 @@
 // Apartment mode on a phone, against a mocked Sheets API (made-up listings).
 //   node tests/apartments_page.test.mjs      (needs the playwright package and its Chromium)
-// Checks marks per plan / building, that scores are re-read after a save, plan changes (and the
-// moved-row guard), pasted photo links, the bookmark's collector, failed saves and expired sign-in.
+// Checks the lodging gestures (swipe, side and middle taps), the bottom bar, marks per plan / building,
+// scores re-read after a save, plan changes (and the moved-row guard), pasted photo links, the
+// bookmark's collector, failed saves and expired sign-in.
 import { createRequire } from 'node:module';
 import { readFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -28,8 +29,8 @@ function term(key, plan) {   // the sheet's Photo Term
   return t;
 }
 const sheet = {
-  RENTALS: () => [['Name', 'Area', 'Decision', 'Utility Score', T, TD, 'Key', 'URL'],
-    ['Alder', 'North', 'Rejected', '0', String(Math.round(80 * term('zil:1'))), 'Candidate', 'zil:1', 'https://www.zillow.com/x/1_zpid'],
+  RENTALS: () => [['Name', 'Area', 'Decision', 'Utility Score', T, TD, 'Key', 'URL', 'All-in Min'],
+    ['Alder', 'North', 'Rejected', '0', String(Math.round(80 * term('zil:1'))), 'Candidate', 'zil:1', 'https://www.zillow.com/x/1_zpid', '$1,500'],
     ['Birch', 'South', 'Candidate', '50', '50', 'Candidate', 'zil:2', 'https://www.zillow.com/x/2_zpid'],
     ['Cedar', 'South', 'Rejected', '5', '5', 'Rejected', 'zil:3', 'https://www.zillow.com/x/3_zpid']],
   RENTALS_PLANS: () => [['Plan', T, TD, 'Lowest Rent', 'Units', 'Notes', 'Bedroom Separation', 'Listing Key', 'Plan ID'],
@@ -65,64 +66,90 @@ await ctx.route('https://sheets.googleapis.com/**', r => {
 });
 const page = await ctx.newPage();
 page.on('pageerror', e => { console.log('  page error:', e.message); failed++; });
-const tile = n => page.locator(`.tile[data-id="${id(n)}"]`), press = (n, k) => tile(n).locator(`[data-k="${k}"]`).tap();
-const saved = () => page.waitForFunction(() => document.getElementById('apt-status').textContent === 'Saved');
-const plan = i => page.locator('.plan b').nth(i).innerText();
+const now = () => page.evaluate(() => items[pos]?.photo.id), text = s => page.locator(s).innerText();
+const saved = () => page.waitForFunction(() => !pending.length && !saving).then(() => page.waitForTimeout(450));
+const go = n => page.evaluate(i => { pos = items.findIndex(x => x.photo.id === i); render(); }, id(n));
+const score = k => page.locator('.apt-plan', {hasText: k}).locator('b').textContent();
+async function swipe(dx, dy = 0, fingers = 1) {
+  const c = await ctx.newCDPSession(page), b = await page.locator('#stage').boundingBox(), x = b.x + b.width / 2, y = b.y + b.height / 2;
+  const at = f => Array.from({length: fingers}, (_, i) => ({x: x + dx * f + i * 30, y: y + dy * f, id: i}));
+  await c.send('Input.dispatchTouchEvent', {type: 'touchStart', touchPoints: at(0)});
+  for (const f of [.3, .6, 1]) await c.send('Input.dispatchTouchEvent', {type: 'touchMove', touchPoints: at(f)});
+  await c.send('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: []}); await page.waitForTimeout(60);
+}
+async function tapStage(f) { const b = await page.locator('#stage').boundingBox(); await page.touchscreen.tap(b.x + b.width * f, b.y + b.height / 2); await page.waitForTimeout(60); }
 try {
-  console.log('Apartment mode');
+  console.log('Apartment mode, on the lodging screen');
+  photos.push(['zil:2', id(8), url(8), url(8), 'Birch kitchen', 'Kitchen', '', '', '', '', '', '', '']);
   await page.goto('https://pa.test/index.html?apartments=1');
-  await page.waitForSelector('.tile');
-  check(await page.locator('.tile').count() === 3 && (await page.locator('#apt-home option').count()) === 2, 'open buildings listed, rejected one without photos left out');
-  check(await page.locator('.tile b').count() === 0, 'sheet text is escaped');
+  await page.waitForSelector('#app.visible');
+  check(await page.locator('#stage').isVisible() && await page.locator('#strip img').count() === 3 && await now() === id(1), 'one large photo and the filmstrip, best building first');
+  check((await text('#progress')).includes('4 unreviewed') && (await text('#apt-name')) === 'Alder · 80', 'progress and the building’s score show');
   check(books.size === 1 && !books.has('12AJpufiet0VtgXl0X4HcZg3lVERyRqWCOomwTTMHdcg'), 'never touches the lodging sheet');
-  const w = await page.evaluate(() => { const a = document.getElementById('apt'); return [a.scrollWidth, a.clientWidth]; });
-  check(w[0] <= w[1], `no sideways scroll (${w})`);
+  const w = await page.evaluate(() => [document.documentElement.scrollWidth, innerWidth, ...[...document.querySelectorAll('#actions button')].map(b => b.scrollWidth - b.clientWidth)]);
+  check(w[0] <= w[1] && Math.max(...w.slice(2)) <= 0, `no sideways scroll, bar labels fit (${w})`);
+  await swipe(-120); check(await now() === id(2), 'swipe left: next unreviewed');
   await page.screenshot({path: join(OUT, 'apt_1.png')});
+  check((await text('#apt-what')) === 'Drawing <b>A</b>' && await page.locator('#apt-what b').count() === 0, 'sheet text is escaped');
+  await swipe(120); check(await now() === id(1), 'swipe right: previous unreviewed');
+  await tapStage(.9); check(await now() === id(2), 'tap the right side: next unreviewed');
+  await swipe(0, -120, 2); check(await now() === id(8), 'two fingers up: next building');
+  await swipe(0, 120, 2); check(await now() === id(1), 'two fingers down: previous building');
 
-  await press(2, 'strong dislike'); await saved();
-  check(await plan(0) === '60' && await plan(1) === '0' && (await page.locator('#apt-head').innerText()).includes('Transit score 80'), 'a strong dislike on one plan zeroes that plan only');
-  await press(2, 'strong dislike'); await saved();
-  check(marks.at(-1)[2] === 'clear' && await plan(0) === '90', 'the same mark again clears it');
-  await press(3, 'weak dislike'); await saved();
-  check(await plan(0) === '63' && (await page.locator('#apt-head').innerText()).includes('Transit score 56'), 'a weak dislike on the building lowers everything once');
-  await press(3, 'normal'); await saved();
-  await press(1, 'strong dislike'); await saved();
-  check(await plan(0) === '90' && (await tile(1).innerText()).includes('doesn’t change a score yet'), 'a dislike with no known plan changes nothing and says so');
-  await tile(1).locator('select').selectOption('b'); await saved();
-  check(photos[1][12] === 'b' && await plan(1) === '0', 'choosing the plan applies the dislike');
+  await go(2); const seq = [];
+  for (let i = 0; i < 4; i++) { await tapStage(.5); seq.push(await page.evaluate(() => OWN[items[pos].pk] || 'clear')); }
+  check(seq.join(' > ') === 'like > weak dislike > strong dislike > clear', `tap the middle: ${seq.join(' > ')}`);
+  await saved(); await page.locator('#info-btn').tap();
+
+  const vis = await page.evaluate(() => { const r = document.getElementById('side').getBoundingClientRect(), c = document.getElementById('apt-cap').getBoundingClientRect();
+    return [r.height, r.bottom <= c.top + 1, !!document.elementFromPoint(r.x + r.width / 2, r.y + 30)?.closest('#side'), document.getElementById('photo').getBoundingClientRect().height]; });
+  check(vis[0] > 120 && vis[1] && vis[2] && vis[3] > 50, `details open beside a smaller photo (${vis})`);
+  await page.screenshot({path: join(OUT, 'apt_info.png')}); await page.locator('#info-btn').tap();
+  await page.locator('#act-dislike').tap(); await saved();
+  check(await score('B2') === '60' && await score('A1') === '0' && (await text('#apt-name')) === 'Alder · 80' && (await text('#banner')) === 'Floor plan rejected', 'Strong on one plan zeroes that plan only');
+  check((await page.locator('#strip img').nth(1).getAttribute('class')).includes('strong') && (await text('#flash')) === 'A1 1 bed: 90 → 0', 'filmstrip and score change show');
+  await page.screenshot({path: join(OUT, 'apt_2.png')});
+  await page.locator('#act-dislike').tap(); await saved();
+  check(marks.at(-1)[2] === 'normal' && await score('A1') === '90', 'the same button again: normal');
+  await go(3); await page.locator('#act-weak').tap(); await saved();
+  check(await score('A1') === '63' && (await text('#apt-name')) === 'Alder · 56', 'Weak on the building lowers everything once');
+  await page.keyboard.press('3'); await saved();
+  check((await text('#banner')) === 'Building rejected' && (await text('#progress')).includes('1 unreviewed'), 'a rejected building drops out of the round');
+  await page.keyboard.press('0'); await saved(); check(marks.at(-1)[2] === 'clear', 'key 0 clears');
+  await go(1); await page.locator('#act-like').tap(); check((await text('#progress')).includes('2 unreviewed'), 'a like doesn’t skip the building’s other photos');
+  await page.locator('#act-dislike').tap(); await saved();
+  check(await score('A1') === '90' && (await page.locator('#apt-plan').getAttribute('class')).includes('ask'), 'a dislike with no known plan changes nothing and asks');
+  await page.locator('#apt-plan').selectOption('b'); await saved();
+  check(photos[1][12] === 'b' && await score('B2') === '0', 'choosing the plan applies it');
   [photos[1], photos[3]] = [photos[3], photos[1]];
-  await tile(1).locator('select').selectOption('a');
-  await page.waitForFunction(() => /photo tab changed/.test(document.getElementById('apt-status').textContent));
-  check(photos[1][12] === '' && photos[3][12] === 'b' && await tile(1).locator('select').inputValue() === 'b', 'a sorted photo tab is never written to the wrong row');
+  await page.locator('#apt-plan').selectOption('a'); await page.waitForFunction(() => /photo tab changed/.test(document.getElementById('save').textContent));
+  check(photos[1][12] === '' && photos[3][12] === 'b' && await page.locator('#apt-plan').inputValue() === 'b', 'a sorted photo tab is never written to the wrong row');
   [photos[1], photos[3]] = [photos[3], photos[1]];
-  await page.locator('#apt-reload').tap(); await page.waitForFunction(() => /Up to date/.test(document.getElementById('apt-status').textContent));
-
-  await page.locator('#apt-who').tap(); await press(2, 'like'); await saved();
-  check(marks.at(-1)[0] === 'T' && (await tile(1).innerText()).includes('J marked: strong dislike'), 'T’s marks are separate and J’s show');
-  await page.locator('#apt-who').tap();
-
-  await tile(2).locator('.ph').tap(); await page.waitForSelector('#apt-lb[open]');
-  await page.waitForTimeout(200); await page.screenshot({path: join(OUT, 'apt_2.png')});
-  await page.locator('#apt-lb [data-step="1"]').tap(); await page.locator('#apt-lb [data-k="like"]').tap(); await saved();
-  check(marks.at(-1)[1] === `zil:1|${id(3)}`, 'marking works in the enlarged view'); await page.locator('#apt-lb [data-close]').tap();
+  marks.push(['T', `zil:1|${id(3)}`, 'weak dislike', 'x']); await page.locator('#refresh-btn').tap(); await page.waitForTimeout(400); await go(3);
+  check((await text('#apt-what')).includes('T: weak dislike'), 'T’s marks show');
+  await page.locator('#bulk-btn').tap(); await page.locator('#bulk-ok').tap(); await saved();
+  check((await text('#progress')).includes(' 0 unreviewed') && marks.filter(m => m[2] === 'normal').length >= 3, 'mark seen as normal');
 
   const before = photos.length;
-  await page.locator('#apt-open-add').tap();
-  await page.locator('#apt-paste').fill(`${id(1)}\tdup\n${id(4)}\tB2 One Bedroom\n${id(5)}\t\n{"u":"https:\\/\\/photos.zillowstatic.com\\/fp\\/${id(6)}-cc_ft_960.jpg"}`);
-  check((await page.locator('#apt-found').innerText()).startsWith('3 new photos, 1 already added'), 'pasted links are recognised, repeats skipped');
-  await page.locator('.pick button').nth(2).tap(); await page.screenshot({path: join(OUT, 'apt_3.png')});
-  await page.locator('#apt-add-go').tap(); await page.waitForFunction(() => document.querySelectorAll('.tile').length === 5);
-  check(photos.length === before + 2 && photos.at(-2)[12] === 'b' && photos.at(-1)[12] === '?' && photos.at(-1).length === 13, 'added with the named plan, or as unknown');
+  await page.locator('#info-btn').tap(); await page.locator('#apt-open').tap();
+  await page.locator('#apt-paste').fill(`${id(1)}\tdup\n${id(4)}\tB2 One Bedroom\n${id(5)}\t5th image of 1 Main St\n{"u":"https:\\/\\/photos.zillowstatic.com\\/fp\\/${id(6)}-cc_ft_960.jpg"}`);
+  check((await text('#apt-found')).startsWith('3 new photos, 1 already added'), 'pasted links are recognised, repeats skipped');
+  await page.locator('#apt-pick button').nth(2).tap(); await page.screenshot({path: join(OUT, 'apt_3.png')});
+  await page.locator('#apt-go').tap(); await page.waitForFunction(() => items[pos]?.photo.id.startsWith('4'));
+  const [p4, p5] = photos.slice(-2);
+  check(photos.length === before + 2 && p4[12] === 'b' && p4[5] === '' && p5[12] === '?' && p5[4] === '' && p5.length === 13, 'added with the named plan or as unknown; filler captions dropped');
+  await go(5); check((await text('#apt-what')) === 'Room not labelled', 'an unlabelled photo says so');
 
-  mode = '500'; await press(3, 'normal'); await page.waitForFunction(() => /Not saved yet/.test(document.getElementById('apt-status').textContent));
+  mode = '500'; await page.locator('#act-like').tap(); await page.waitForFunction(() => /save failed/.test(document.getElementById('save').textContent));
   const n = marks.length; mode = 'ok';
-  page.once('dialog', d => d.accept()); await page.reload(); await page.waitForFunction(() => document.getElementById('apt-status')?.textContent === 'Saved');
+  page.once('dialog', d => d.accept()); await page.reload(); await page.waitForSelector('#app.visible'); await saved();
   check(marks.length === n + 1, 'a mark that failed to save is sent after a reload');
+  check(await now() === id(5), 'a reload keeps your place');
   await page.locator('#apt-copy').evaluate(b => b.click()); await page.waitForTimeout(100);
   const code = await page.evaluate(() => navigator.clipboard.readText());
   mode = '401'; let asked = ''; page.once('dialog', d => { asked = d.message(); d.dismiss(); });
-  await press(3, 'like'); await page.waitForFunction(() => /Signed out/.test(document.getElementById('apt-status').textContent));
-  check(/sign-in expired/.test(asked) && JSON.parse(await page.evaluate(() => localStorage.getItem('pa_apt_pending'))).length === 1, 'an expired sign-in keeps the mark');
+  await page.locator('#act-weak').tap(); await page.waitForFunction(() => /signed out/.test(document.getElementById('save').textContent));
+  check(/sign-in expired/.test(asked) && await page.evaluate(() => JSON.parse(localStorage.getItem('pa_pending|RENTALS')).length) === 1, 'an expired sign-in keeps the mark');
 
   const z = await ctx.newPage(); const says = []; z.on('dialog', d => { says.push(d.message()); d.accept(); });
   await z.route('https://zillow.test/**', r => r.fulfill({contentType: 'text/html', body: `<img src="${url(9)}" alt="another home">

@@ -1,28 +1,183 @@
-// Apartment mode (?apartments=1): photo review for the apartment search, on its own Google Sheet.
-// index.html handles sign-in and the reviewer, then loads this file. Nothing about the listings is
-// stored in this repo: photos load from the listing site, everything else from the sheet.
+// Apartment mode (?apartments=1): the lodging review's screen on the apartment search's own Google
+// Sheet. index.html loads this file before it reads the sheet. Everything not replaced here (swipes,
+// filmstrip, order, "seen", saving, filters) is index.html's own code, so the two stay the same.
 //   RENTALS         one row per building; scores are formulas
 //   RENTALS_PLANS   one row per floor plan, scored on its own size, rent and photo marks
 //   RENTALS_PHOTOS  one row per photo; Plan = '' (whole building), a Plan ID, or '?' (one plan, not
 //                   known which: its marks are kept but don't change a score)
 //   RENTALS_MARKS   append-only log (Reviewer, Photo Key, Mark, At), last row wins
-'use strict';
 (() => {
 BOOK = '1P8JlAuWzTZVsjef0u8OurcKid9esxqnxgn1zKTc1S28';
-const MARKS_A = [['like', 'Like'], ['normal', 'Normal'], ['weak dislike', 'Weak dislike'], ['strong dislike', 'Strong dislike']];
-const PHOTO_HDR = ['Key', 'Photo ID', 'URL', 'Thumb', 'Label', 'Room', 'Class', 'Bath', 'Group', 'Twin', 'Also In', 'Flag', 'Plan'];
-const FILTERS = [['all', 'All'], ['todo', 'Not marked'], ['disliked', 'Disliked'], ['flagged', 'Flagged']];
-const PENDING = 'pa_apt_pending';
-let homes = [], plans = [], photos = [], marks = {};   // marks: 'J' + '\n' + photo key → mark
-let cur = null, filter = 'all', list = [], idx = 0, found = [];
-let pending = [], saving = false;
-try { pending = JSON.parse(localStorage.getItem(PENDING) || '[]'); } catch (e) {}
-const keep = () => { try { localStorage.setItem(PENDING, JSON.stringify(pending)); } catch (e) {} };
+const WEAK = 'weak dislike', STRONG = 'strong dislike', disliked = m => m === WEAK || m === STRONG;
+const T = 'Utility Score (Transit Groceries)', TD = 'Decision (Transit Groceries)', SCORES_AT = ['RENTALS!A:DH', 'RENTALS_PLANS!A:U'];
+let homes = {}, plans = [], theirs = {};   // theirs: the other reviewer's marks, {photo key: {T: mark}}
+const plansOf = k => plans.filter(p => p.key === k);
+const planOf = p => plans.find(x => x.key === p.key && x.id === p.plan);
 
-// ---------- photo links ----------
+// ---------- reading ----------
+function table(values) {
+  const [h = [], ...rows] = values || [];
+  return rows.map((r, i) => Object.assign(Object.fromEntries(h.map((k, j) => [k, String(r[j] ?? '').trim()])), {_row: i + 2}));
+}
+function readScores([a, b]) {
+  homes = Object.fromEntries(table(a).filter(r => r.Key).map(r => [r.Key, {key: r.Key, name: r.Name, area: r.Area, url: r.URL, transit: +r[T] || 0,
+    walking: +r['Utility Score'] || 0, open: r.Decision !== 'Rejected' || r[TD] !== 'Rejected', decision: r[TD], rent: r['All-in Min'] || '',
+    rail: r['Nearest Light Rail'] || '', reason: r.Reasoning || ''}]));
+  plans = table(b).filter(r => r['Plan ID']).map(r => ({key: r['Listing Key'], id: r['Plan ID'], name: r.Plan, transit: +r[T] || 0, rent: r['Lowest Rent'],
+    decision: r[TD], units: r.Units, bedroom: r['Bedroom Separation'], island: r['Kitchen Island']}));
+}
+readAll = async () => batchGet([...SCORES_AT, 'RENTALS_PHOTOS!A:M', 'RENTALS_MARKS!A:D']);
+ingest = got => {
+  readScores(got);
+  HDR = []; GROUPS = {}; TWINS = {}; setCopies(); REUSE = {photos: {}, listings: {}}; parseQueue(null); parseCmpLog([]);
+  LISTINGS = {};
+  for (const r of table(got[2])) if (r.Key && r['Photo ID'])
+    (LISTINGS[r.Key] ||= {photos: []}).photos.push({key: r.Key, id: r['Photo ID'], url: safeUrl(r.URL), thumb: safeUrl(r.Thumb || r.URL),
+      label: r.Label, room: r.Room, cls: 'room', bath: false, flag: r.Flag, plan: r.Plan || '', row: r._row});
+  ROWS = Object.values(homes).filter(h => LISTINGS[h.key]).map(h => ({key: h.key, url: h.url, name: h.name, district: h.area, details: {}, deals: '',
+    dealScan: '', night: h.rent.replace(/[$,]/g, '') || '0', rank: 1000 - h.transit, notes: ''}));   // best transit score first
+  parseMarks(got[3] || []);
+  theirs = {};
+  for (const [who, pk, m] of (got[3] || []).slice(1)) if (pk && who !== REVIEWER) { const o = theirs[pk] ||= {}; if (!m || m === 'clear') delete o[who]; else o[who] = m; }
+  for (const [, pk, m, at] of pending) { if (m === 'clear') { delete OWN[pk]; delete OWN_AT[pk]; } else { OWN[pk] = m; OWN_AT[pk] = at; } }
+  deriveMarks();
+};
+const baseReload = reloadData;
+reloadData = async user => { await baseReload(false); if (user) flash(`${ROWS.length} buildings with photos`); };
+
+// ---------- what a mark means ----------
+const allMarks = pk => [MARKS[pk], ...Object.values(theirs[pk] || {})].filter(Boolean);
+const strongAt = (key, plan) => (LISTINGS[key]?.photos || []).some(p => p.plan === plan && allMarks(key + '|' + p.id).includes(STRONG));
+const ruledOut = p => strongAt(p.key, '') ? 'building' : p.plan && p.plan !== '?' && strongAt(p.key, p.plan) ? 'plan' : '';
+listingStatus = key => {
+  if (strongAt(key, '')) return 'rejected';
+  const ms = (LISTINGS[key]?.photos || []).map(p => MARKS[key + '|' + p.id]), like = ms.includes('like'), no = ms.some(disliked);
+  return like && no ? 'mixed' : like ? 'liked' : '';
+};
+// A like doesn't finish a building here: only a strong dislike takes its other photos out of the round.
+eligible = it => !MARKS[it.pk] && !ruledOut(it.photo);
+bulkCandidates = () => [...viewed].filter(pk => !MARKS[pk] && LISTINGS[pk.split('|')[0]]);
+mark = kind => {
+  const it = items[pos]; if (!it) return;
+  if (kind === 'dislike') kind = WEAK;   // key 2
+  const now = kind === null ? null : OWN[it.pk] === kind ? 'normal' : kind;
+  postMarks({[it.pk]: now});
+  if (disliked(now) && it.photo.plan === '?') flash('Saved, but not counted: choose a plan below');
+  else if (now === STRONG) flash(it.photo.plan ? 'Floor plan rejected' : 'Building rejected');
+};
+rejectListing = () => mark(STRONG);
+cycleMark = () => { const it = items[pos]; if (it) mark({like: WEAK, [WEAK]: STRONG, [STRONG]: null}[OWN[it.pk]] ?? (OWN[it.pk] === STRONG ? null : 'like')); };
+
+// ---------- scores: the sheet works them out; read them again after each save ----------
+let reading = null;
+scheduleScores = () => { clearTimeout(reading); reading = setTimeout(rereadScores, 300); };
+async function rereadScores() {
+  if (pending.length) return;   // the save that's coming asks again
+  const it = items[pos], was = it && homes[it.lkey]?.transit, plan = it && planOf(it.photo), planWas = plan?.transit;
+  try { readScores(await batchGet(SCORES_AT)); }
+  catch (e) { return e instanceof AuthError ? authLost() : showSave('Saved. Couldn’t re-read the scores: ' + e.message, true); }
+  render(); showSave('');
+  if (!it) return;
+  const h = homes[it.lkey], p = planOf(it.photo);
+  if (p && p.transit !== planWas) flash(`${p.name}: ${planWas} → ${p.transit}`);
+  else if (h && h.transit !== was) flash(`${h.name}: ${was} → ${h.transit}`);
+}
+async function setPlan(p, plan) {
+  const was = p.plan;
+  p.plan = plan; render(); showSave('saving…');
+  try {   // the row may have moved if someone sorted the tab: check before writing to it
+    const [[r = []] = []] = await batchGet([`RENTALS_PHOTOS!A${p.row}:B${p.row}`]);
+    if (r[0] !== p.key || r[1] !== p.id) throw new Error('the photo tab changed. Press ↻ sheet and try again');
+    await batchUpdate([{range: `RENTALS_PHOTOS!M${p.row}`, values: [[plan]]}]);
+    showSave(''); scheduleScores();
+  } catch (e) { p.plan = was; render(); showSave('Plan not saved: ' + e.message, true); if (e instanceof AuthError) authLost(); }
+}
+
+// ---------- screen ----------
+document.head.insertAdjacentHTML('beforeend', `<style>
+#mark-badge.weak { background: #9a5b00; } #mark-badge.strong { background: #b03a2e; }
+#strip img.weak { opacity: 1; border-color: #e08e0b; } #strip img.strong { opacity: 1; border-color: #c0392b; }
+#act-weak { background: #3f2c0a; border-color: #7a5410; color: #f5bd6b; } #act-dislike { background: #4a1a16; }
+#actions button { min-width: 0; font-size: 14px; }
+#apt-cap { flex-shrink: 0; display: flex; gap: 10px; align-items: center; justify-content: space-between; padding: 6px 10px; background: #161616; border-top: 1px solid #333; font-size: 13px; }
+#apt-cap > div { min-width: 0; } #apt-cap b { color: #eee; } #apt-what { color: #aaa; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+#apt-cap label { flex: 0 0 45%; max-width: 240px; color: #888; font-size: 11px; } #apt-plan { width: 100%; font-size: 13px; padding: 7px 6px; } #apt-plan.ask { border-color: #e08e0b; color: #f5bd6b; }
+#stage { min-height: 0; overflow: hidden; } #flag-badge { max-width: calc(100% - 28px); } #stage.flagged #banner { top: 46px; }
+@media (max-width: 820px) { #header.open #price-wrap, #header.open #clear-seen-btn { display: none; } #main.info #side { max-height: none; flex: 0 0 62%; } #main.info #banner, #main.info #flag-badge { display: none !important; } }
+.apt-plan { padding: 3px 0; border-top: 1px solid #2a2a2a; } .apt-plan b { display: inline-block; min-width: 26px; } .apt-plan.cur { color: #f0b27a; }
+#apt-add { margin: auto; width: min(94vw, 640px); max-height: 90vh; overflow: auto; background: #1c1c1c; color: #bbb; border: 1px solid #444; border-radius: 10px; padding: 18px; font-size: 14px; line-height: 1.5; }
+#apt-add::backdrop { background: rgba(0,0,0,.7); } #apt-add h3 { color: #eee; margin: 0 0 8px; } #apt-add p { margin: 8px 0; }
+#apt-add button, #apt-add select { font-size: 14px; padding: 9px 12px; } #apt-add select { width: 100%; }
+#apt-add textarea { width: 100%; height: 90px; background: #222; color: #eee; border: 1px solid #444; border-radius: 6px; padding: 8px; font-size: 16px; }
+#apt-pick { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 6px; } #apt-pick button { padding: 0; overflow: hidden; border: 2px solid #27ae60; }
+#apt-pick button[aria-pressed=false] { opacity: .25; border-color: #444; } #apt-pick img { display: block; width: 100%; aspect-ratio: 4/3; object-fit: cover; }
+</style>`);
+$('strip').insertAdjacentHTML('beforebegin', `<div id="apt-cap"><div><b id="apt-name"></b><div id="apt-what"></div></div>
+  <label>Marks count for<select id="apt-plan"></select></label></div>`);
+$('act-like').textContent = 'Like';
+$('act-dislike').textContent = 'Strong'; $('act-dislike').setAttribute('aria-label', 'Strong dislike'); $('act-dislike').onclick = () => mark(STRONG);
+$('act-like').insertAdjacentHTML('afterend', '<button id="act-weak" aria-label="Weak dislike">Weak</button>');
+$('act-weak').onclick = () => mark(WEAK);
+$('refresh-btn').insertAdjacentHTML('afterend', '<button id="apt-open" class="wide">Add photos</button>');
+$('unavail-chk').parentElement.style.display = 'none'; $('unavail-chk').parentElement.classList.remove('wide');
+$('price-wrap').firstElementChild.textContent = '$/month'; $('price-wrap').title = 'Lowest monthly rent. Leave blank for no limit.';
+Object.keys(PHOTO_VIEWS).forEach(k => delete PHOTO_VIEWS[k]);
+Object.assign(PHOTO_VIEWS, {rooms: () => true, inside: p => !['Floor plan', 'Shared space'].includes(p.room), plans: p => p.room === 'Floor plan',
+  disliked: p => allMarks(p.key + '|' + p.id).some(disliked), flagged: p => !!p.flag});
+VIEW_ORDER.splice(0, VIEW_ORDER.length, 'rooms', 'inside', 'plans', 'disliked', 'flagged');
+$('photo-view').innerHTML = [['rooms', 'All photos'], ['inside', 'Rooms'], ['plans', 'Floor plans'], ['disliked', 'Disliked'], ['flagged', 'Flagged']]
+  .map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
+for (const td of document.querySelectorAll('#help-dialog td')) {
+  if (td.textContent === 'cycle like → dislike → clear') td.textContent = 'cycle like → weak → strong → clear';
+  if (td.textContent.startsWith('like / dislike (again')) { td.textContent = 'like / weak dislike / strong dislike (again: normal) / clear'; td.previousElementSibling.innerHTML = '<kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>0</kbd>'; }
+  if (td.textContent.startsWith('reject the listing')) td.textContent = 'strong dislike';
+}
+$('help-title').insertAdjacentHTML('afterend', `<p style="margin:0">A strong dislike sets the score to 0 and a weak one to 0.7 of it, for the plan or building under the photo.
+  Marks for “one plan, not sure which” wait until you choose.</p>`);
+document.addEventListener('keydown', e => {   // index.html handles the other keys
+  if (e.key !== '3' || e.metaKey || e.ctrlKey || e.altKey || /SELECT|INPUT|TEXTAREA/.test(e.target.tagName) || $('apt-add').open
+      || $('help-overlay').classList.contains('visible') || $('bulk-overlay').classList.contains('visible')) return;
+  e.preventDefault(); mark(STRONG);
+});
+
+const baseRender = render;
+render = () => {
+  baseRender();
+  $('progress').innerHTML = $('progress').innerHTML.replace(/<span class="wide-txt">[^<]*\b0 other photos hidden<\/span>/, '');
+  const it = items[pos];
+  $('apt-cap').style.display = it ? '' : 'none';
+  if (!it) { if (!ROWS.length) $('empty').innerHTML = 'No photos yet.<br>Tap ⓘ, then Add photos.'; return; }
+  const p = it.photo, h = homes[it.lkey], m = MARKS[it.pk], out = ruledOut(p), ps = plansOf(it.lkey), plan = planOf(p);
+  $('mark-badge').textContent = {like: '♥ LIKE', [WEAK]: 'WEAK DISLIKE', [STRONG]: '✗ STRONG DISLIKE', normal: 'seen'}[m] || '';
+  $('stage').classList.toggle('rejected', !!out);
+  if (out) { $('banner').className = 'rejected'; $('banner').textContent = out === 'building' ? 'Building rejected' : 'Floor plan rejected'; }
+  else { $('banner').className = ''; $('banner').textContent = ''; }
+  $('stage').classList.toggle('flagged', !!p.flag);
+  $('flag-badge').textContent = p.flag ? '⚑ ' + p.flag : '';
+  for (const im of $('strip').children) { const s = MARKS[im.dataset.pk]; if (disliked(s)) { im.classList.remove('seen'); im.classList.add(s === WEAK ? 'weak' : 'strong'); } }
+
+  $('apt-name').textContent = `${h.name} · ${h.transit}`;
+  const other = Object.entries(theirs[it.pk] || {}).map(([w, x]) => `${w}: ${x}`).join(', ');
+  $('apt-what').textContent = [p.room && p.label.toLowerCase().includes(p.room.toLowerCase()) ? '' : p.room, p.label || (p.room ? '' : 'Room not labelled'), other].filter(Boolean).join(' · ');
+  const opts = [['', 'Whole building'], ['?', 'One plan, not sure which'], ...ps.map(x => [x.id, x.name])];
+  if (!opts.some(o => o[0] === p.plan)) opts.push([p.plan, p.plan]);
+  $('apt-plan').parentElement.style.display = ps.length || p.plan ? '' : 'none';
+  $('apt-plan').innerHTML = opts.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join('');
+  $('apt-plan').value = p.plan;
+  $('apt-plan').classList.toggle('ask', p.plan === '?' && allMarks(it.pk).some(disliked));
+
+  $('l-meta').innerHTML = [`<b>Transit ${h.transit}</b> · walking ${h.walking} · ${esc(h.decision)}`, [h.area, h.rail && 'light rail: ' + h.rail, h.rent && 'from ' + h.rent].filter(Boolean).map(esc).join(' · '),
+    ...ps.sort((a, b) => b.transit - a.transit).map(x => `<div class="apt-plan ${x === plan ? 'cur' : ''}"><b>${x.transit}</b> ${esc([x.name, x.rent, x.bedroom && x.bedroom !== 'Unknown' && 'bedroom: ' + x.bedroom.toLowerCase(),
+      x.island && x.island !== 'Unknown' && (x.island === 'Yes' ? 'island' : 'no island'), x.units && 'units ' + x.units].filter(Boolean).join(' · '))}</div>`)].filter(Boolean).join('<br>').replace(/<br>(?=<div)|(?<=<\/div>)<br>/g, '');
+  $('l-notes').innerHTML = h.reason ? `<div class="notes">${esc(h.reason)}</div>` : '';
+  $('p-info').innerHTML = `Photo ${it.i + 1} / ${it.n}` + (p.flag ? `<div class="flagnote">⚑ ${esc(p.flag)}</div>` : '');
+};
+$('apt-plan').onchange = e => { e.target.blur(); const it = items[pos]; if (it) setPlan(it.photo, e.target.value); };
+
+// ---------- add photos ----------
 const photoUrl = id => `https://photos.zillowstatic.com/fp/${id}-uncropped_scaled_within_1536_1152.webp`;
 const thumbUrl = id => `https://photos.zillowstatic.com/fp/${id}-p_e.jpg`;
-const img = u => /^https:\/\//.test(u) ? esc(u) : '';
+const ROOMS = [['Floor plan', /floor ?plan/i], ['Bathroom', /bath/i], ['Kitchen', /kitchen/i], ['Living room', /living/i], ['Bedroom', /\bbedroom\b(?! apartment)/i], ['Laundry', /laundry|washer/i]];
 function parsePasted(text) {   // [{id, label}] in order; takes the bookmark's lines, links, or page source
   const out = new Map(), t = text.replace(/\\u002[fF]|\\\//g, '/');
   for (const line of t.split('\n')) {
@@ -30,13 +185,13 @@ function parsePasted(text) {   // [{id, label}] in order; takes the bookmark's l
     if (tidy) { if (!out.has(tidy[1])) out.set(tidy[1], (tidy[2] || '').trim().slice(0, 80)); continue; }
     for (const m of line.matchAll(/photos\.zillowstatic\.com\/fp\/([0-9a-f]{32})/g)) if (!out.has(m[1])) out.set(m[1], '');
   }
-  return [...out].map(([id, label]) => ({id, label}));
+  return [...out].map(([id, label]) => ({id, label: /^(\d+\w\w image of|building photo)/i.test(label) ? '' : label}));   // Zillow's fillers say nothing
 }
+const codeIn = label => /\b[A-Z]\d{1,2}[a-z]?\b/.exec(label)?.[0].toLowerCase();
 function guessPlan(label, ps) {   // "B5 One Bedroom" → the plan named B5; otherwise unknown
-  if (!ps.length) return '';
-  const code = /\b[A-Z]\d{1,2}[a-z]?\b/.exec(label)?.[0].toLowerCase();
-  return (code && ps.find(p => p.name.toLowerCase().split(/[\s,]/)[0] === code)?.id) || '?';
+  return !ps.length ? '' : (codeIn(label) && ps.find(p => p.name.toLowerCase().split(/[\s,]/)[0] === codeIn(label))?.id) || '?';
 }
+const guessRoom = label => codeIn(label) ? '' : ROOMS.find(([, re]) => re.test(label))?.[0] || '';   // "B5 One Bedroom" names a plan, not a room
 // Runs on a page you have open: copies the IDs of the photos it has loaded. Looks in the open gallery first.
 function collect() {
   const pick = root => {
@@ -57,230 +212,48 @@ function collect() {
     () => prompt('Copy this, then paste it into the photo review page:', text));
 }
 const BOOKMARK = 'javascript:' + encodeURIComponent(`(${collect})()`);
-
-// ---------- reading ----------
-function table(values) {
-  const [h = [], ...rows] = values;
-  return rows.map((r, i) => Object.assign(Object.fromEntries(h.map((k, j) => [k, String(r[j] ?? '').trim()])), {_row: i + 2}));
-}
-const T = 'Utility Score (Transit Groceries)', TD = 'Decision (Transit Groceries)';
-function readScores([a, b]) {
-  homes = table(a).filter(r => r.Key).map(r => ({key: r.Key, name: r.Name, area: r.Area, url: r.URL, transit: +r[T] || 0,
-    walking: +r['Utility Score'] || 0, open: r.Decision !== 'Rejected' || r[TD] !== 'Rejected', decision: r[TD]}));
-  plans = table(b).filter(r => r['Plan ID']).map(r => ({key: r['Listing Key'], id: r['Plan ID'], name: r.Plan, transit: +r[T] || 0,
-    rent: r['Lowest Rent'], decision: r[TD], units: r.Units, notes: r.Notes, bedroom: r['Bedroom Separation']}));
-}
-const SCORE_RANGES = ['RENTALS!A:DH', 'RENTALS_PLANS!A:U'];
-async function readAll() {
-  const got = await batchGet([...SCORE_RANGES, 'RENTALS_PHOTOS!A:M', 'RENTALS_MARKS!A:D']);
-  readScores(got);
-  photos = table(got[2]).filter(r => r.Key && r['Photo ID']).map(r => ({key: r.Key, id: r['Photo ID'], url: r.URL, thumb: r.Thumb || r.URL,
-    label: r.Label, flag: r.Flag, plan: r.Plan || '', row: r._row}));
-  marks = {};
-  for (const [who, pk, m] of [...got[3].slice(1), ...pending]) if (pk) { if (!m || m === 'clear') delete marks[who + '\n' + pk]; else marks[who + '\n' + pk] = m; }
-}
-const pk = p => p.key + '|' + p.id;
-const markOf = (p, who = REVIEWER) => marks[who + '\n' + pk(p)] || '';
-const mine = () => photos.filter(p => p.key === cur);
-const plansOf = k => plans.filter(p => p.key === k);
-const shown = () => mine().filter(p => filter === 'all' || (filter === 'todo' && !markOf(p)) || (filter === 'flagged' && p.flag)
-  || (filter === 'disliked' && REVIEWERS.some(w => /dislike/.test(markOf(p, w)))));
-
-// ---------- saving ----------
-const status = (msg, err) => { const s = A('status'); s.textContent = msg; s.classList.toggle('err', !!err); };
-function failed(e, what) {
-  if (e instanceof AuthError) {
-    status('Signed out. Your marks are kept here', true);
-    if (confirm('Your Google sign-in expired. Sign in again? Unsaved marks are kept and saved afterwards.')) connectGoogle();
-  } else status(`${what}: ${e.message}`, true);
-}
-let timer = null;
-const queue = (ms = 700) => { clearTimeout(timer); timer = setTimeout(flush, ms); };
-async function flush() {
-  if (saving || !pending.length) return;
-  saving = true;
-  const batch = pending.slice();
-  status('Saving…');
-  let ok = false;
-  try {
-    await appendRows('RENTALS_MARKS', batch);
-    pending = pending.slice(batch.length); keep(); ok = true;
-    if (!pending.length) await refresh();
-  } catch (e) {
-    failed(e, ok ? 'Saved, but the scores couldn’t be re-read' : 'Not saved yet');
-    if (!ok && !(e instanceof AuthError)) queue(15000);
-  } finally { saving = false; }
-  if (ok && pending.length) queue(0);
-}
-async function refresh() { readScores(await batchGet(SCORE_RANGES)); status('Saved'); render(); }
-function setMark(p, k) {
-  const m = markOf(p) === k ? 'clear' : k, id = REVIEWER + '\n' + pk(p);
-  if (m === 'clear') delete marks[id]; else marks[id] = m;
-  pending.push([REVIEWER, pk(p), m, nowStamp()]); keep();
-  status('Saving…'); render(); queue();
-}
-async function setPlan(p, plan) {
-  const was = p.plan;
-  p.plan = plan; render(); status('Saving…');
-  try {   // the row may have moved if someone sorted the tab: check before writing to it
-    const [[r = []]] = await batchGet([`RENTALS_PHOTOS!A${p.row}:B${p.row}`]);
-    if (r[0] !== p.key || r[1] !== p.id) throw new Error('the photo tab changed. Press Reload, then try again');
-    await batchUpdate([{range: `RENTALS_PHOTOS!M${p.row}`, values: [[plan]]}]);
-    await refresh();
-  } catch (e) { p.plan = was; render(); failed(e, 'Plan not saved'); }
-}
-async function addPhotos() {
-  const ps = plansOf(cur), rows = found.filter(f => f.on).map(f =>
-    [cur, f.id, photoUrl(f.id), thumbUrl(f.id), f.label, '', 'unknown', '', '', '', '', '', guessPlan(f.label, ps)]);
-  if (!rows.length) return;
-  A('add-go').disabled = true;
-  try {
-    await api(`/values/${encodeURIComponent('RENTALS_PHOTOS!A:M')}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
-      {method: 'POST', body: JSON.stringify({values: rows})});
-    A('add').close(); A('paste').value = ''; found = [];
-    await readAll(); render(); status(`${rows.length} photos added`);
-  } catch (e) { A('add').close(); failed(e, 'Photos not added'); }
-}
-
-// ---------- screen ----------
-document.head.insertAdjacentHTML('beforeend', `<style>
-#apt{position:fixed;inset:0;overflow:auto;background:#141714;color:#e8ece9;font:16px/1.4 system-ui,sans-serif;z-index:5;-webkit-text-size-adjust:100%}
-#apt *{box-sizing:border-box} #apt .w{max-width:1100px;margin:0 auto;padding:14px 14px 70px;display:grid;gap:14px;grid-template-columns:minmax(0,1fr)}
-#apt h1{font-size:21px;margin:0} #apt p{margin:0} #apt a{color:#7cc7ff} #apt .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-#apt .dim{color:#a3aea7;font-size:14px} #apt .err{color:#ff9a8f}
-#apt button,#apt select,#apt textarea,#apt .btn{font:inherit;color:inherit;background:#232823;border:1px solid #3b433d;border-radius:8px;min-height:42px;padding:6px 12px;text-decoration:none}
-#apt button{cursor:pointer} #apt button:disabled{opacity:.45} #apt [aria-pressed=true]{background:#e8ece9;color:#141714;border-color:#e8ece9}
-#apt select{width:100%} #apt textarea{width:100%;height:110px} #apt :focus-visible{outline:2px solid #7cc7ff;outline-offset:1px}
-#apt .plans{display:grid;gap:6px} #apt .plan{display:grid;grid-template-columns:44px 1fr;gap:10px;padding:8px 10px;border:1px solid #333a35;border-radius:8px}
-#apt .plan b{font-size:20px;font-variant-numeric:tabular-nums} #apt .plan.no{opacity:.6}
-#apt .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,250px),1fr));gap:12px}
-#apt .tile{border:1px solid #333a35;border-radius:10px;overflow:hidden;background:#1b1f1c;display:flex;flex-direction:column}
-#apt .tile[data-m=like]{border-color:#5fca7e} #apt .tile[data-m="weak dislike"]{border-color:#f0a640} #apt .tile[data-m="strong dislike"]{border-color:#ff7a6c}
-#apt .ph{border:0;border-radius:0;padding:0;background:#0b0d0c;min-height:120px} #apt .ph img{display:block;width:100%;aspect-ratio:4/3;object-fit:cover}
-#apt .body{padding:10px;display:grid;gap:8px;margin-top:auto} #apt .flag{color:#f5bd6b;font-size:14px}
-#apt .mk{display:grid;grid-template-columns:repeat(4,1fr);gap:5px} #apt .mk button{padding:3px 2px;font-size:13px;line-height:1.15}
-#apt .mk [data-k=like][aria-pressed=true]{background:#1e4a2b;color:#9ff0b6;border-color:#5fca7e}
-#apt .mk [data-k="weak dislike"][aria-pressed=true]{background:#4a3410;color:#ffd08a;border-color:#f0a640}
-#apt .mk [data-k="strong dislike"][aria-pressed=true]{background:#55201b;color:#ffb8b0;border-color:#ff7a6c}
-#apt .btn{display:inline-flex;align-items:center} #apt dialog{margin:auto;padding:0;border:1px solid #3b433d;border-radius:12px;background:#1b1f1c;color:inherit;width:min(94vw,760px);max-height:92vh;overflow:auto}
-#apt dialog::backdrop{background:#000c} #apt dialog .w{padding:14px} #apt .pick{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:6px}
-#apt .pick button{padding:0;overflow:hidden;min-height:0} #apt .pick img{display:block;width:100%;aspect-ratio:4/3;object-fit:cover} #apt .pick [aria-pressed=false]{opacity:.25}
-#apt #apt-lb{width:100vw;height:100dvh;max-width:none;max-height:none;margin:0;border:0;border-radius:0;padding:0;background:#080a09}
-#apt #apt-lb[open]{display:grid;grid-template-rows:minmax(0,1fr) auto} #apt #apt-big{width:100%;height:100%;object-fit:contain}
-#apt #apt-lb .body{background:#1b1f1c;padding:12px 14px calc(12px + env(safe-area-inset-bottom,0px))}
-</style>`);
-document.body.insertAdjacentHTML('beforeend', `<div id="apt" hidden><div class="w">
-  <div class="row"><h1>Apartment photos</h1><span class="dim" id="apt-status" role="status"></span></div>
-  <div class="row"><button id="apt-who"></button><button id="apt-reload">Reload</button><button id="apt-open-add">Add photos</button><a class="btn" id="apt-link" target="_blank" rel="noopener">Listing</a></div>
-  <label><span class="dim">Building, best transit score first</span><select id="apt-home"></select></label>
-  <div id="apt-head"></div>
-  <div class="row" id="apt-filters"></div><div class="grid" id="apt-grid"></div></div>
-  <dialog id="apt-lb"><img id="apt-big" referrerpolicy="no-referrer" alt=""><div class="body" id="apt-lbbody"></div></dialog>
-  <dialog id="apt-add"><div class="w"><h1 id="apt-add-title"></h1>
-    <p>Open the listing’s gallery on Zillow, scroll to the end, then tap your saved bookmark. It copies the photo links. Paste them here.</p>
-    <textarea id="apt-paste" aria-label="Photo links" placeholder="Paste photo links"></textarea>
-    <p id="apt-found" class="dim"></p><div class="pick" id="apt-pick"></div>
-    <div class="row"><button id="apt-add-go" disabled>Add photos</button><button id="apt-add-close">Close</button></div>
-    <details><summary>Set up the bookmark</summary><p>Bookmark any page and name it “Copy photos”. Edit the bookmark and replace its address with this code.</p>
-    <p><button id="apt-copy">Copy the code</button></p></details></div></dialog></div>`);
-const A = id => document.getElementById('apt-' + id);
-const actions = p => `<div class="mk">${MARKS_A.map(([k, t]) => `<button data-k="${k}" aria-pressed="${markOf(p) === k}">${t}</button>`).join('')}</div>`;
-function planPicker(p) {
-  const ps = plansOf(p.key);
-  if (!ps.length && !p.plan) return '';
-  const known = ['', '?', ...ps.map(x => x.id)].includes(p.plan);
-  const opts = [['?', 'One plan, not sure which'], ['', 'Whole building'], ...ps.map(x => [x.id, x.name]), ...(known ? [] : [[p.plan, p.plan]])];
-  const idle = p.plan === '?' && REVIEWERS.some(w => /dislike/.test(markOf(p, w)));
-  return `<label><span class="dim">Marks count for</span><select data-plan>${opts.map(([v, t]) => `<option value="${esc(v)}" ${v === p.plan ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>`
-    + (idle ? '<p class="flag">This dislike doesn’t change a score yet. Choose a plan or the whole building.</p>' : '');
-}
-const others = p => REVIEWERS.filter(w => w !== REVIEWER && markOf(p, w)).map(w => `<p class="dim">${esc(w)} marked: ${esc(markOf(p, w))}</p>`).join('');
-const controls = p => `<p>${esc(p.label || 'Photo')}</p>${p.flag ? `<p class="flag">${esc(p.flag)}</p>` : ''}${others(p)}${planPicker(p)}${actions(p)}`;
-function render() {
-  const picks = homes.filter(h => h.open || photos.some(p => p.key === h.key)).sort((a, b) => b.transit - a.transit);
-  if (!picks.some(h => h.key === cur)) cur = picks[0]?.key ?? null;
-  A('who').textContent = `Reviewing as ${REVIEWER}`;
-  A('home').innerHTML = picks.map(h => { const n = photos.filter(p => p.key === h.key).length;
-    return `<option value="${esc(h.key)}" ${h.key === cur ? 'selected' : ''}>${h.transit} · ${esc(h.name)} (${n ? n + ' photos' : 'no photos'})</option>`; }).join('');
-  const h = homes.find(x => x.key === cur); if (!h) { A('head').textContent = 'No open listings in RENTALS.'; return; }
-  A('link').href = safeUrl(h.url); A('link').textContent = /zillow\.com/.test(h.url) ? 'Open on Zillow' : 'Open listing';
-  const all = mine(), done = all.filter(p => markOf(p)).length;
-  A('head').innerHTML = `<p><b>Transit score ${h.transit}</b> · walking ${h.walking} · ${esc(h.decision)} · ${esc(h.area)}</p>
-    <p class="dim">You marked ${done} of ${all.length} photos. Tap a mark again to clear it.</p>
-    <div class="plans" style="margin-top:8px">${plansOf(cur).sort((a, b) => b.transit - a.transit).map(p => `<div class="plan ${p.decision === 'Rejected' ? 'no' : ''}"><b>${p.transit}</b>
-      <div>${esc(p.name)} · ${esc(p.rent || 'rent unknown')}<p class="dim">${esc([p.decision, p.bedroom && p.bedroom !== 'Unknown' ? 'bedroom: ' + p.bedroom.toLowerCase() : '', p.units && 'units ' + p.units].filter(Boolean).join(' · '))}</p></div></div>`).join('')}</div>`;
-  A('filters').innerHTML = FILTERS.map(([k, t]) => `<button data-f="${k}" aria-pressed="${filter === k}">${t}</button>`).join('');
-  const s = shown();
-  A('grid').innerHTML = s.map((p, i) => `<article class="tile" data-id="${esc(p.id)}" data-m="${esc(markOf(p))}"><button class="ph" data-open="${i}" aria-label="Enlarge photo">
-    <img src="${img(p.thumb)}" alt="${esc(p.label || 'Listing photo')}" loading="lazy" referrerpolicy="no-referrer"></button><div class="body">${controls(p)}</div></article>`).join('')
-    || `<p class="dim">${all.length ? 'No photos in this view.' : 'No photos yet. Tap Add photos.'}</p>`;
-  if (A('lb').open) renderBig();
-}
-function renderBig() {
-  const p = list[idx]; if (!p) return;
-  if (A('big').getAttribute('src') !== p.url) A('big').src = img(p.url);
-  A('big').alt = p.label || 'Listing photo';
-  A('lbbody').innerHTML = controls(p) + `<div class="row"><button data-step="-1">Previous</button><button data-step="1">Next</button><span class="dim">${idx + 1} of ${list.length}</span><button data-close style="margin-left:auto">Close</button></div>`;
-}
-const step = d => { idx = (idx + d + list.length) % list.length; renderBig(); };
+document.body.insertAdjacentHTML('beforeend', `<dialog id="apt-add" aria-labelledby="apt-add-title"><h3 id="apt-add-title">Add photos</h3>
+  <select id="apt-home" aria-label="Building"></select>
+  <p>Open the <a id="apt-link" target="_blank" rel="noopener noreferrer">listing</a>’s gallery on Zillow, scroll to the end, then tap your saved bookmark. It copies the photo links. Paste them here.</p>
+  <textarea id="apt-paste" aria-label="Photo links" placeholder="Paste photo links"></textarea><p id="apt-found"></p><div id="apt-pick"></div>
+  <p><button id="apt-go" disabled>Add photos</button> <button id="apt-close">Close</button></p>
+  <details><summary>Set up the bookmark</summary><p>Bookmark any page and name it “Copy photos”. Edit the bookmark and replace its address with this code.</p><p><button id="apt-copy">Copy the code</button></p></details></dialog>`);
+let found = [];
 function renderFound() {
   const n = found.filter(f => f.on).length;
-  A('pick').innerHTML = found.map((f, i) => `<button data-i="${i}" aria-pressed="${f.on}" aria-label="${esc(f.label || 'Photo ' + (i + 1))}"><img src="${thumbUrl(f.id)}" alt="" loading="lazy" referrerpolicy="no-referrer"></button>`).join('');
-  A('add-go').disabled = !n; A('add-go').textContent = n ? `Add ${n} photos` : 'Add photos';
+  $('apt-pick').innerHTML = found.map((f, i) => `<button data-i="${i}" aria-pressed="${f.on}" aria-label="${esc(f.label || 'Photo ' + (i + 1))}"><img src="${thumbUrl(f.id)}" alt="" loading="lazy" referrerpolicy="no-referrer"></button>`).join('');
+  $('apt-go').disabled = !n; $('apt-go').textContent = n ? `Add ${n} photos` : 'Add photos';
 }
-
-// ---------- events ----------
-const photoAt = el => { const t = el.closest('.tile'); return t ? mine().find(p => p.id === t.dataset.id) : list[idx]; };
-document.getElementById('apt').addEventListener('click', e => {
-  const b = e.target.closest('button'); if (!b) return;
-  const d = b.dataset;
-  if (d.k) setMark(photoAt(b), d.k);
-  else if (d.f) { filter = d.f; render(); }
-  else if (d.open !== undefined) { list = shown(); idx = +d.open; renderBig(); A('lb').showModal(); }
-  else if (d.step) step(+d.step);
-  else if (d.close !== undefined) A('lb').close();
-  else if (d.i !== undefined) { found[+d.i].on = !found[+d.i].on; renderFound(); }
-});
-document.getElementById('apt').addEventListener('change', e => {
-  if (e.target.dataset.plan !== undefined) setPlan(photoAt(e.target), e.target.value);
-  else if (e.target.id === 'apt-home') { cur = e.target.value; filter = 'all'; render(); A('home').blur(); }
-});
-A('who').onclick = pickOther;
-function pickOther() {
-  const next = REVIEWERS[(REVIEWERS.indexOf(REVIEWER) + 1) % REVIEWERS.length];
-  REVIEWER = next; try { localStorage.setItem('pa_reviewer', next); } catch (e) {}
-  render();
-}
-A('reload').onclick = async () => { status('Reading the sheet…'); try { await readAll(); render(); status(pending.length ? 'Saving…' : 'Up to date'); queue(0); } catch (e) { failed(e, 'Couldn’t reload'); } };
-A('open-add').onclick = () => { A('add-title').textContent = `Add photos to ${homes.find(h => h.key === cur)?.name || ''}`; A('add').showModal(); };
-A('add-close').onclick = () => A('add').close();
-A('add-go').onclick = addPhotos;
-A('copy').onclick = () => navigator.clipboard.writeText(BOOKMARK).then(() => { A('copy').textContent = 'Copied'; }, () => prompt('Copy this code:', BOOKMARK));
-A('paste').oninput = () => {
-  const got = parsePasted(A('paste').value), have = new Set(mine().map(p => p.id));
+function readPaste() {
+  const key = $('apt-home').value, text = $('apt-paste').value, got = parsePasted(text), have = new Set((LISTINGS[key]?.photos || []).map(p => p.id));
+  $('apt-link').href = safeUrl(homes[key]?.url);
   found = got.filter(f => !have.has(f.id)).map(f => ({...f, on: true}));
   const old = got.length - found.length;
-  A('found').textContent = !A('paste').value.trim() ? '' : !got.length ? 'No Zillow photo links in that text.'
+  $('apt-found').textContent = !text.trim() ? '' : !got.length ? 'No Zillow photo links in that text.'
     : `${found.length} new photos${old ? `, ${old} already added` : ''}. Tap any that belong to another listing to leave them out.`;
   renderFound();
+}
+$('apt-open').onclick = e => {
+  e.target.blur();
+  $('apt-home').innerHTML = Object.values(homes).filter(h => h.open || LISTINGS[h.key]).sort((a, b) => b.transit - a.transit)
+    .map(h => `<option value="${esc(h.key)}">${h.transit} · ${esc(h.name)} (${LISTINGS[h.key]?.photos.length || 'no'} photos)</option>`).join('');
+  if (items[pos]) $('apt-home').value = items[pos].lkey;
+  readPaste(); $('apt-add').showModal();
 };
-document.addEventListener('keydown', e => {
-  if (!A('lb').open || e.metaKey || e.ctrlKey || e.altKey || e.target.tagName === 'SELECT') return;
-  if (e.key === 'ArrowRight') step(1); else if (e.key === 'ArrowLeft') step(-1);
-  else if (/^[1-4]$/.test(e.key)) setMark(list[idx], MARKS_A[e.key - 1][0]); else return;
-  e.preventDefault();
-});
-let x0 = null;
-A('big').addEventListener('touchstart', e => { x0 = e.touches.length === 1 ? e.touches[0].clientX : null; }, {passive: true});
-A('big').addEventListener('touchend', e => { if (x0 === null) return; const dx = e.changedTouches[0].clientX - x0; x0 = null; if (Math.abs(dx) > 50) step(dx < 0 ? 1 : -1); });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flush(); });
-window.addEventListener('beforeunload', e => { if (pending.length) { e.preventDefault(); e.returnValue = ''; } });
-
-(async () => {
-  document.title = 'Apartment Photos';
-  try { await readAll(); }
-  catch (e) { if (e instanceof AuthError) return show('auth-screen'); return loading('Couldn’t read the sheet: ' + e.message); }
-  show(''); document.getElementById('apt').hidden = false;
-  render(); status(pending.length ? 'Saving…' : 'Marks save automatically'); queue(0);
-})();
+$('apt-add').addEventListener('keydown', e => e.stopPropagation());   // typing there mustn't mark photos
+$('apt-home').onchange = readPaste; $('apt-paste').oninput = readPaste; $('apt-close').onclick = () => $('apt-add').close();
+$('apt-pick').onclick = e => { const b = e.target.closest('button'); if (b) { found[+b.dataset.i].on = !found[+b.dataset.i].on; renderFound(); } };
+$('apt-copy').onclick = () => navigator.clipboard.writeText(BOOKMARK).then(() => { $('apt-copy').textContent = 'Copied'; }, () => prompt('Copy this code:', BOOKMARK));
+$('apt-go').onclick = async () => {
+  const key = $('apt-home').value, ps = plansOf(key), rows = found.filter(f => f.on)
+    .map(f => [key, f.id, photoUrl(f.id), thumbUrl(f.id), f.label, guessRoom(f.label), 'room', '', '', '', '', '', guessPlan(f.label, ps)]);
+  $('apt-go').disabled = true;
+  try {
+    await api(`/values/${encodeURIComponent('RENTALS_PHOTOS!A:M')}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`, {method: 'POST', body: JSON.stringify({values: rows})});
+  } catch (e) { $('apt-found').textContent = 'Not added: ' + e.message; renderFound(); if (e instanceof AuthError) authLost(); return; }
+  $('apt-paste').value = ''; $('apt-add').close();
+  await reloadData(false);
+  const j = items.findIndex(x => x.pk === `${key}|${rows[0][1]}`); if (j >= 0) { pos = j; render(); }
+  flash(`${rows.length} photos added`);
+};
 })();
