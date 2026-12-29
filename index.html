@@ -1832,7 +1832,7 @@ function pickReviewer() {
   if (!authed) return show('auth-screen');
   if (apartments) {
     loading('Loading…');
-    try { await new Promise((ok, no) => document.body.appendChild(Object.assign(document.createElement('script'), {src: 'apartments.js?v=3', onload: ok, onerror: no}))); }
+    try { await new Promise((ok, no) => document.body.appendChild(Object.assign(document.createElement('script'), {src: 'apartments.js?v=4', onload: ok, onerror: no}))); }
     catch (e) { return loading('Couldn’t load apartments.js'); }
   }
   loadPending();

@@ -1,15 +1,15 @@
 // Apartment mode (?apartments=1): the lodging review's screen on the apartment search's own Google
 // Sheet. index.html loads this file before it reads the sheet. Everything not replaced here (swipes,
 // filmstrip, order, "seen", saving, filters) is index.html's own code, so the two stay the same.
-//   RENTALS         one row per building; scores are formulas
-//   RENTALS_PLANS   one row per floor plan, scored on its own size, rent and photo marks
-//   RENTALS_PHOTOS  one row per photo; Plan = '' (whole building), a Plan ID, or '?' (one plan, not
+//   Units           one row per unit or floor plan; scores are formulas. Building Key ties it to its
+//                   building's photos, and Unit ID (when set) to photos of that plan alone
+//   RENTALS_PHOTOS  one row per photo; Plan = '' (whole building), a Unit ID, or '?' (one plan, not
 //                   known which: its marks are kept but don't change a score)
 //   RENTALS_MARKS   append-only log (Reviewer, Photo Key, Mark, At), last row wins
 (() => {
 BOOK = '1P8JlAuWzTZVsjef0u8OurcKid9esxqnxgn1zKTc1S28';
 const WEAK = 'weak dislike', STRONG = 'strong dislike', disliked = m => m === WEAK || m === STRONG;
-const T = 'Utility Score (Transit Groceries)', TD = 'Decision (Transit Groceries)', SCORES_AT = ['RENTALS!A:DH', 'RENTALS_PLANS!A:U'];
+const T = 'Utility Score (Transit Groceries)', TD = 'Decision (Transit Groceries)', SCORES_AT = ['Units!A:CZ'];
 let homes = {}, plans = [], theirs = {};   // theirs: the other reviewer's marks, {photo key: {T: mark}}
 const plansOf = k => plans.filter(p => p.key === k);
 const planOf = p => plans.find(x => x.key === p.key && x.id === p.plan);
@@ -19,26 +19,32 @@ function table(values) {
   const [h = [], ...rows] = values || [];
   return rows.map((r, i) => Object.assign(Object.fromEntries(h.map((k, j) => [k, String(r[j] ?? '').trim()])), {_row: i + 2}));
 }
-function readScores([a, b]) {
-  homes = Object.fromEntries(table(a).filter(r => r.Key).map(r => [r.Key, {key: r.Key, name: r.Name, area: r.Area, url: r.URL, transit: +r[T] || 0,
-    walking: +r['Utility Score'] || 0, open: r.Decision !== 'Rejected' || r[TD] !== 'Rejected', decision: r[TD], rent: r['All-in Min'] || '',
-    rail: r['Nearest Light Rail'] || '', address: r.Address || '', reason: r.Reasoning || ''}]));
-  plans = table(b).filter(r => r['Plan ID']).map(r => ({key: r['Listing Key'], id: r['Plan ID'], name: r.Plan, transit: +r[T] || 0, rent: r['Lowest Rent'],
-    decision: r[TD], units: r.Units, bedroom: r['Bedroom Separation'], island: r['Kitchen Island']}));
+function readScores([values]) {
+  const rows = table(values).filter(r => r['Building Key']).map(r => ({...r, _t: +r[T] || 0}));
+  homes = {}; plans = [];
+  for (const r of rows) {
+    const key = r['Building Key'], was = homes[key], open = r.Decision !== 'Rejected' || r[TD] !== 'Rejected';
+    // a building shows its best unit's scores, and stays in the round while any unit is in it
+    if (!was || r._t > was.transit) homes[key] = {key, name: r.Name, area: r.Area, url: r.URL, transit: r._t, walking: +r['Utility Score'] || 0,
+      open, decision: r[TD], rent: r['All-in Min'] || '', rail: r['Nearest Light Rail'] || '', address: r.Address || '', reason: r.Reasoning || ''};
+    homes[key].open ||= open || !!was?.open;
+    if (r['Unit ID']) plans.push({key, id: r['Unit ID'], name: r.Unit, transit: r._t, rent: r['All-in Min'], decision: r[TD], units: r['Unit Numbers'],
+      bedroom: r['Bedroom Separation'], island: r['Kitchen Island']});
+  }
 }
 readAll = async () => batchGet([...SCORES_AT, 'RENTALS_PHOTOS!A:M', 'RENTALS_MARKS!A:D']);
 ingest = got => {
   readScores(got);
   HDR = []; GROUPS = {}; TWINS = {}; setCopies(); REUSE = {photos: {}, listings: {}}; parseQueue(null); parseCmpLog([]);
   LISTINGS = {};
-  for (const r of table(got[2])) if (r.Key && r['Photo ID'])
+  for (const r of table(got[1])) if (r.Key && r['Photo ID'])
     (LISTINGS[r.Key] ||= {photos: []}).photos.push({key: r.Key, id: r['Photo ID'], url: safeUrl(r.URL), thumb: safeUrl(r.Thumb || r.URL),
       label: r.Label, room: r.Room, cls: 'room', bath: false, flag: r.Flag, plan: r.Plan || '', row: r._row});
   ROWS = Object.values(homes).filter(h => LISTINGS[h.key]).map(h => ({key: h.key, url: h.url, name: h.name, district: h.area, details: {}, deals: '',
     dealScan: '', night: h.rent.replace(/[$,]/g, '') || '0', rank: 1000 - h.transit, notes: ''}));   // best transit score first
-  parseMarks(got[3] || []);
+  parseMarks(got[2] || []);
   theirs = {};
-  for (const [who, pk, m] of (got[3] || []).slice(1)) if (pk && who !== REVIEWER) { const o = theirs[pk] ||= {}; if (!m || m === 'clear') delete o[who]; else o[who] = m; }
+  for (const [who, pk, m] of (got[2] || []).slice(1)) if (pk && who !== REVIEWER) { const o = theirs[pk] ||= {}; if (!m || m === 'clear') delete o[who]; else o[who] = m; }
   for (const [, pk, m, at] of pending) { if (m === 'clear') { delete OWN[pk]; delete OWN_AT[pk]; } else { OWN[pk] = m; OWN_AT[pk] = at; } }
   deriveMarks();
 };
@@ -261,7 +267,7 @@ function collect(REVIEW) {
 const BOOKMARK = 'javascript:' + encodeURIComponent(`(${collect})(${JSON.stringify(location.origin + location.pathname + '?apartments=1')})`);
 document.body.insertAdjacentHTML('beforeend', `<dialog id="apt-add" aria-labelledby="apt-add-title"><h3 id="apt-add-title">Add photos</h3>
   <select id="apt-home" aria-label="Building"></select>
-  <p>Open the <a id="apt-link" target="_blank" rel="noopener noreferrer">listing</a> on Zillow in your browser, type “Zillow photos” in the address bar and pick the bookmark. In the bar that appears, tap Send, or Copy and paste here.</p>
+  <p>Open the <a id="apt-link" target="_blank" rel="noopener noreferrer">listing</a> on Zillow in your browser, then open your bookmarks list and tap “Zillow photos”. In the bar that appears, tap Send, or Copy and paste here.</p>
   <textarea id="apt-paste" aria-label="Photo links" placeholder="Paste photo links"></textarea><p id="apt-found"></p><div id="apt-pick"></div>
   <p><button id="apt-go" disabled>Add photos</button> <button id="apt-close">Close</button></p>
   <details><summary>Set up the bookmark</summary><p>Bookmark any page and name it “Zillow photos”. Edit the bookmark and replace its address with this code.</p><p><button id="apt-copy">Copy the code</button></p></details></dialog>`);
