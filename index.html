@@ -264,7 +264,7 @@ label.chk input { cursor: pointer; }
 
 <div id="auth-screen" class="screen">
   <h1>Listing Photos</h1>
-  <p>Sign in with the Google account that can edit the trip-planning sheet.</p>
+  <p>Sign in with the Google account that can edit the sheet.</p>
   <button class="big primary" onclick="connectGoogle()">Sign in with Google</button>
 </div>
 
@@ -1822,20 +1822,15 @@ function pickReviewer() {
 (async function boot() {
   const authed = handleAuth();
   PARAMS = new URLSearchParams(location.search);
-  if (PARAMS.get('apartments') === '1') {   // its own sheet and screen: see apartments.js
-    if (!authed) return show('auth-screen');
-    try { REVIEWER = localStorage.getItem('pa_reviewer') || ''; } catch (e) {}
-    if (!REVIEWERS.includes(REVIEWER)) return pickReviewer();
-    loading('Reading the sheet…');
-    const js = document.createElement('script');
-    js.src = 'apartments.js';
-    js.onerror = () => loading('Couldn’t load apartments.js');
-    document.body.appendChild(js);
-    return;
-  }
-  TAB = PARAMS.get('tab') || '';
+  const apartments = PARAMS.get('apartments') === '1';   // the same screen on another sheet: see apartments.js
+  TAB = apartments ? 'RENTALS' : PARAMS.get('tab') || '';
   if (!TAB) return show('tab-screen');
   if (!authed) return show('auth-screen');
+  if (apartments) {
+    loading('Loading…');
+    try { await new Promise((ok, no) => document.body.appendChild(Object.assign(document.createElement('script'), {src: 'apartments.js?v=2', onload: ok, onerror: no}))); }
+    catch (e) { return loading('Couldn’t load apartments.js'); }
+  }
   loadPending();
   try { REVIEWER = localStorage.getItem('pa_reviewer') || ''; } catch (e) {}
   if (!REVIEWERS.includes(REVIEWER)) return pickReviewer();
