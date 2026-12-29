@@ -456,6 +456,8 @@ const REVIEWERS = ["J", "T"];
 const SCORES = {liked: 3, neutral: 5, partial: 7, rejected: 10};   // photo_rules.py SCORES
 const SCORE_DELAY = 20000;   // write the score columns this long after the last mark (app_support.SheetWriter)
 
+let BOOK = SHEET_ID;   // the sheet api() talks to; apartment mode (apartments.js) switches it
+
 // Set in boot(), after the sign-in redirect has put ?tab=… back in the address.
 let PARAMS = new URLSearchParams(), TAB = '', REVIEWER = '';
 
@@ -516,7 +518,7 @@ function signedOut() {
 class AuthError extends Error {}
 async function api(path, opts = {}) {
   if (!accessToken) throw new AuthError('signed out');
-  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}${path}`, {
+  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${BOOK}${path}`, {
     ...opts, headers: {Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json', ...(opts.headers || {})},
   });
   if (res.status === 401) { signedOut(); throw new AuthError('sign-in expired'); }
@@ -1820,6 +1822,17 @@ function pickReviewer() {
 (async function boot() {
   const authed = handleAuth();
   PARAMS = new URLSearchParams(location.search);
+  if (PARAMS.get('apartments') === '1') {   // its own sheet and screen: see apartments.js
+    if (!authed) return show('auth-screen');
+    try { REVIEWER = localStorage.getItem('pa_reviewer') || ''; } catch (e) {}
+    if (!REVIEWERS.includes(REVIEWER)) return pickReviewer();
+    loading('Reading the sheet…');
+    const js = document.createElement('script');
+    js.src = 'apartments.js';
+    js.onerror = () => loading('Couldn’t load apartments.js');
+    document.body.appendChild(js);
+    return;
+  }
   TAB = PARAMS.get('tab') || '';
   if (!TAB) return show('tab-screen');
   if (!authed) return show('auth-screen');
