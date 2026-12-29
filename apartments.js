@@ -22,7 +22,7 @@ function table(values) {
 function readScores([a, b]) {
   homes = Object.fromEntries(table(a).filter(r => r.Key).map(r => [r.Key, {key: r.Key, name: r.Name, area: r.Area, url: r.URL, transit: +r[T] || 0,
     walking: +r['Utility Score'] || 0, open: r.Decision !== 'Rejected' || r[TD] !== 'Rejected', decision: r[TD], rent: r['All-in Min'] || '',
-    rail: r['Nearest Light Rail'] || '', reason: r.Reasoning || ''}]));
+    rail: r['Nearest Light Rail'] || '', address: r.Address || '', reason: r.Reasoning || ''}]));
   plans = table(b).filter(r => r['Plan ID']).map(r => ({key: r['Listing Key'], id: r['Plan ID'], name: r.Plan, transit: +r[T] || 0, rent: r['Lowest Rent'],
     decision: r[TD], units: r.Units, bedroom: r['Bedroom Separation'], island: r['Kitchen Island']}));
 }
@@ -140,6 +140,7 @@ document.addEventListener('keydown', e => {   // index.html handles the other ke
   e.preventDefault(); mark(STRONG);
 });
 
+window.aptReady = () => takeIncoming();   // index.html calls it once the screen is up
 const baseRender = render;
 render = () => {
   baseRender();
@@ -191,33 +192,79 @@ const codeIn = label => /\b[A-Z]\d{1,2}[a-z]?\b/.exec(label)?.[0].toLowerCase();
 function guessPlan(label, ps) {   // "B5 One Bedroom" → the plan named B5; otherwise unknown
   return !ps.length ? '' : (codeIn(label) && ps.find(p => p.name.toLowerCase().split(/[\s,]/)[0] === codeIn(label))?.id) || '?';
 }
+// The bookmark's first line says which page it ran on: find that listing or building.
+function homeOf(text) {
+  const [, path, title] = /^page\t([^\t\n]*)\t?(.*)$/m.exec(text) || []; if (!path) return '';
+  const zpid = /\/(\d+)_zpid/.exec(path)?.[1], words = t => t.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(), at = words(`${path} ${title}`);
+  if (homes['zil:' + zpid]) return 'zil:' + zpid;
+  const hit = Object.values(homes).filter(h => (h.address && at.includes(words(h.address))) || at.includes(words(h.name)));
+  return hit.length === 1 ? hit[0].key : '';
+}
 const guessRoom = label => codeIn(label) ? '' : ROOMS.find(([, re]) => re.test(label))?.[0] || '';   // "B5 One Bedroom" names a plan, not a room
-// Runs on a page you have open: copies the IDs of the photos it has loaded. Looks in the open gallery first.
-function collect() {
-  const pick = root => {
+// The bookmark: runs on a Zillow listing or building page you have open. It reads the photo list the page
+// has already loaded (its embedded data, else the pictures on screen), makes no requests, and shows a bar
+// with Send and Copy. A tap does the sending: Safari won't let a bookmark use the clipboard by itself.
+function collect(REVIEW) {
+  const old = document.getElementById('pa-bar'); if (old) old.remove();
+  if (!/(^|\.)zillow\.com$/.test(location.hostname)) return alert('Open a Zillow listing or building page first.');
+  const ID = /zillowstatic\.com\/fp\/([0-9a-f]{32})/;
+  // Lists of other homes, people and logos: not this listing's photos.
+  const SKIP = /nearby|similar|comps|recommend|homeslike|collection|agent|broker|attribution|logo|profile|breadcrumb|streetview|staticmap|advert|searchresults|listresults|mapresults|searchpagestate/i;
+  const tidy = t => String(t || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  const listed = new Map(), add = (m, id, label) => { if (!m.has(id) || !m.get(id)) m.set(id, tidy(label)); };
+  let left = 400000;
+  const walk = (v, plan, caption) => {
+    if (left-- < 0 || v === null) return;
+    if (typeof v === 'string') {
+      const m = ID.exec(v);
+      if (m && v.length < 400) add(listed, m[1], caption || plan);
+      else if (v.length > 400 && /^[\[{]/.test(v)) { try { walk(JSON.parse(v), plan, ''); } catch (e) {} }
+      return;
+    }
+    if (typeof v !== 'object') return;
+    if (Array.isArray(v)) return v.forEach(x => walk(x, plan, caption));
+    const cap = typeof v.caption === 'string' && v.caption ? v.caption : caption;
+    for (const k of Object.keys(v)) {
+      if (SKIP.test(k)) continue;
+      if (/floor_?plans?$/i.test(k) && Array.isArray(v[k])) v[k].forEach(p => walk(p, p && typeof p.name === 'string' ? p.name : plan, ''));
+      else walk(v[k], plan, cap);
+    }
+  };
+  document.querySelectorAll('script[type="application/json"], script#__NEXT_DATA__').forEach(e => { try { walk(JSON.parse(e.textContent), '', ''); } catch (x) {} });
+  const onScreen = root => {
     const m = new Map();
     root.querySelectorAll('img, source').forEach(e => {
-      for (const x of `${e.currentSrc || ''} ${e.src || ''} ${e.srcset || ''}`.matchAll(/zillowstatic\.com\/fp\/([0-9a-f]{32})/g))
-        if (!m.has(x[1]) || !m.get(x[1])) m.set(x[1], (e.alt || '').replace(/\s+/g, ' '));
+      for (const x of `${e.currentSrc || ''} ${e.src || ''} ${e.srcset || ''}`.matchAll(/zillowstatic\.com\/fp\/([0-9a-f]{32})/g)) add(m, x[1], e.alt);
     });
     return m;
   };
-  let best = new Map();
-  document.querySelectorAll('[role=dialog], dialog').forEach(d => { const m = pick(d); if (m.size > best.size) best = m; });
-  if (best.size < 3) best = pick(document);
-  const text = [...best].map(([id, alt]) => id + '\t' + alt).join('\n');
-  const n = best.size;
-  if (!n) return alert('No Zillow photos found on this page.');
-  navigator.clipboard.writeText(text).then(() => alert(n + ' photos copied. Paste them into the photo review page.'),
-    () => prompt('Copy this, then paste it into the photo review page:', text));
+  let gallery = new Map();
+  document.querySelectorAll('[role=dialog], dialog').forEach(d => { const m = onScreen(d); if (m.size > gallery.size) gallery = m; });
+  let best = listed.size >= gallery.size ? listed : gallery;
+  if (best.size < 3) { const m = onScreen(document); if (m.size > best.size) best = m; }
+  const says = Math.max(0, ...[...document.body.innerText.matchAll(/see all (\d+) photos/gi)].map(m => +m[1]));
+  const n = best.size, text = [`page\t${location.pathname}\t${tidy((document.querySelector('h1') || {}).innerText)}`, ...[...best].map(([id, label]) => id + '\t' + label)].join('\n');
+  const bar = document.createElement('div'); bar.id = 'pa-bar';
+  bar.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:2147483647;background:#111;color:#fff;font:16px/1.4 system-ui,sans-serif;padding:14px 14px calc(14px + env(safe-area-inset-bottom));display:flex;flex-wrap:wrap;gap:10px;align-items:center';
+  const msg = document.createElement('div'); msg.style.cssText = 'flex:1 1 100%';
+  msg.textContent = !n ? 'No photos found on this page.' : `${n} photos found${says ? ' of ' + says : ''}.` + (n < says - 2 ? ' For the rest, reload the page and run this again, or open the gallery and scroll to the end first.' : '');
+  bar.append(msg);
+  const button = (label, fn, main) => { const b = document.createElement('button'); b.textContent = label; b.onclick = fn;
+    b.style.cssText = `font:inherit;padding:11px 16px;border-radius:9px;border:1px solid #555;color:#fff;background:${main ? '#1a6fb0' : '#333'}`; bar.append(b); return b; };
+  if (n) {
+    button('Send to photo review', () => { window.open(REVIEW + '#photos=' + encodeURIComponent(text), '_blank'); }, true);
+    const c = button('Copy', () => { navigator.clipboard.writeText(text).then(() => { c.textContent = 'Copied'; }, () => prompt('Copy this:', text)); });
+  }
+  button('Close', () => bar.remove());
+  (document.querySelector('dialog[open]') || document.body).append(bar);
 }
-const BOOKMARK = 'javascript:' + encodeURIComponent(`(${collect})()`);
+const BOOKMARK = 'javascript:' + encodeURIComponent(`(${collect})(${JSON.stringify(location.origin + location.pathname + '?apartments=1')})`);
 document.body.insertAdjacentHTML('beforeend', `<dialog id="apt-add" aria-labelledby="apt-add-title"><h3 id="apt-add-title">Add photos</h3>
   <select id="apt-home" aria-label="Building"></select>
-  <p>Open the <a id="apt-link" target="_blank" rel="noopener noreferrer">listing</a>’s gallery on Zillow, scroll to the end, then tap your saved bookmark. It copies the photo links. Paste them here.</p>
+  <p>Open the <a id="apt-link" target="_blank" rel="noopener noreferrer">listing</a> on Zillow in your browser, type “Zillow photos” in the address bar and pick the bookmark. In the bar that appears, tap Send, or Copy and paste here.</p>
   <textarea id="apt-paste" aria-label="Photo links" placeholder="Paste photo links"></textarea><p id="apt-found"></p><div id="apt-pick"></div>
   <p><button id="apt-go" disabled>Add photos</button> <button id="apt-close">Close</button></p>
-  <details><summary>Set up the bookmark</summary><p>Bookmark any page and name it “Copy photos”. Edit the bookmark and replace its address with this code.</p><p><button id="apt-copy">Copy the code</button></p></details></dialog>`);
+  <details><summary>Set up the bookmark</summary><p>Bookmark any page and name it “Zillow photos”. Edit the bookmark and replace its address with this code.</p><p><button id="apt-copy">Copy the code</button></p></details></dialog>`);
 let found = [];
 function renderFound() {
   const n = found.filter(f => f.on).length;
@@ -240,8 +287,19 @@ $('apt-open').onclick = e => {
   if (items[pos]) $('apt-home').value = items[pos].lkey;
   readPaste(); $('apt-add').showModal();
 };
+function takeIncoming() {   // photos sent by the bookmark (index.html kept them through any sign-in)
+  let text = ''; try { text = localStorage.getItem('pa_apt_incoming') || ''; localStorage.removeItem('pa_apt_incoming'); } catch (e) {}
+  if (!text) return;
+  $('apt-open').click(); $('apt-paste').value = text; pasted();
+}
+function pasted() {
+  const text = $('apt-paste').value, key = homeOf(text);
+  if (key && [...$('apt-home').options].some(o => o.value === key)) $('apt-home').value = key;
+  readPaste();
+  if (text.startsWith('page\t') && !key) $('apt-found').textContent += ' I couldn’t tell which building this is: choose it above.';
+}
 $('apt-add').addEventListener('keydown', e => e.stopPropagation());   // typing there mustn't mark photos
-$('apt-home').onchange = readPaste; $('apt-paste').oninput = readPaste; $('apt-close').onclick = () => $('apt-add').close();
+$('apt-home').onchange = readPaste; $('apt-paste').oninput = pasted; $('apt-close').onclick = () => $('apt-add').close();
 $('apt-pick').onclick = e => { const b = e.target.closest('button'); if (b) { found[+b.dataset.i].on = !found[+b.dataset.i].on; renderFound(); } };
 $('apt-copy').onclick = () => navigator.clipboard.writeText(BOOKMARK).then(() => { $('apt-copy').textContent = 'Copied'; }, () => prompt('Copy this code:', BOOKMARK));
 $('apt-go').onclick = async () => {

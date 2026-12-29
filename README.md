@@ -123,9 +123,12 @@ Photos load straight from Zillow.
 - The line under the photo shows the building, its transit score, the room, and what the photo's marks
   count for. A strong dislike takes that plan's (or building's) other photos out of the round.
 - Marks on a `?` photo are kept but don't change a score until you choose a plan or the whole building.
-- **Add photos:** open a listing's gallery on Zillow, scroll to the end and tap a saved bookmark that
-  copies the photo links, then paste them. On a phone the button is behind ⓘ. Bookmark setup is in its
-  window. The bookmark only reads a page you have open. A photo captioned with a plan's name ("B5 One Bedroom") is given that plan.
+- **Add photos:** open a listing or building on Zillow in your own browser and run the "Zillow photos"
+  bookmark (type its name in the address bar). It reads the photo list the page has already loaded, or
+  the open gallery, and shows a bar with **Send to photo review** and **Copy**. Send opens this page with
+  the building chosen and the photos ready to check and add. The bookmark makes no requests of its own.
+  Set it up from ⓘ → Add photos → Set up the bookmark. A photo Zillow lists under a named plan, or
+  captions with its name ("B5 One Bedroom"), is given that plan.
 
 `node tests/apartments_page.test.mjs` checks it against a mocked Sheets API. `tests/photo_embed.html?u=<address>`
 shows whether a photo host allows its photos on another site.
