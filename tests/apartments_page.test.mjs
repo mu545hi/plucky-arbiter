@@ -29,13 +29,11 @@ function term(key, plan) {   // the sheet's Photo Term
   return t;
 }
 const sheet = {
-  RENTALS: () => [['Name', 'Area', 'Decision', 'Utility Score', T, TD, 'Key', 'URL', 'All-in Min'],
-    ['Alder', 'North', 'Rejected', '0', String(Math.round(80 * term('zil:1'))), 'Candidate', 'zil:1', 'https://www.zillow.com/x/1_zpid', '$1,500'],
-    ['Birch', 'South', 'Candidate', '50', '50', 'Candidate', 'zil:2', 'https://www.zillow.com/x/2_zpid'],
-    ['Cedar', 'South', 'Rejected', '5', '5', 'Rejected', 'zil:3', 'https://www.zillow.com/x/3_zpid']],
-  RENTALS_PLANS: () => [['Plan', T, TD, 'Lowest Rent', 'Units', 'Notes', 'Bedroom Separation', 'Listing Key', 'Plan ID'],
-    ['A1 1 bed', String(Math.round(90 * term('zil:1', 'a'))), 'Candidate', '$1,500', '101', '', 'Full wall', 'zil:1', 'a'],
-    ['B2 1 bed', String(Math.round(60 * term('zil:1', 'b'))), 'Candidate', '$1,900', '', '', 'Unknown', 'zil:1', 'b']],
+  Units: () => [['Name', 'Unit', 'Area', 'Decision', 'Utility Score', T, TD, 'Building Key', 'Unit ID', 'URL', 'All-in Min', 'Unit Numbers', 'Bedroom Separation'],
+    ['Alder', 'B2 1 bed', 'North', 'Rejected', '0', String(Math.round(60 * term('zil:1', 'b'))), 'Candidate', 'zil:1', 'b', 'https://www.zillow.com/x/1_zpid', '$1,900', '', 'Unknown'],
+    ['Alder', 'A1 1 bed', 'North', 'Rejected', '0', String(Math.round(90 * term('zil:1', 'a'))), 'Candidate', 'zil:1', 'a', 'https://www.zillow.com/x/1_zpid', '$1,500', '101', 'Full wall'],
+    ['Birch', '#2', 'South', 'Candidate', '50', '50', 'Candidate', 'zil:2', '', 'https://www.zillow.com/x/2_zpid'],
+    ['Cedar', '#3', 'South', 'Rejected', '5', '5', 'Rejected', 'zil:3', '', 'https://www.zillow.com/x/3_zpid']],
   RENTALS_PHOTOS: () => photos, RENTALS_MARKS: () => marks,
 };
 let mode = 'ok';
@@ -84,7 +82,7 @@ try {
   await page.goto('https://pa.test/index.html?apartments=1');
   await page.waitForSelector('#app.visible');
   check(await page.locator('#stage').isVisible() && await page.locator('#strip img').count() === 3 && await now() === id(1), 'one large photo and the filmstrip, best building first');
-  check((await text('#progress')).includes('4 unreviewed') && (await text('#apt-name')) === 'Alder · 80', 'progress and the building’s score show');
+  check((await text('#progress')).includes('4 unreviewed') && (await text('#apt-name')) === 'Alder · 90', 'progress and the building’s score show');
   check(books.size === 1 && !books.has('12AJpufiet0VtgXl0X4HcZg3lVERyRqWCOomwTTMHdcg'), 'never touches the lodging sheet');
   const w = await page.evaluate(() => [document.documentElement.scrollWidth, innerWidth, ...[...document.querySelectorAll('#actions button')].map(b => b.scrollWidth - b.clientWidth)]);
   check(w[0] <= w[1] && Math.max(...w.slice(2)) <= 0, `no sideways scroll, bar labels fit (${w})`);
@@ -106,13 +104,13 @@ try {
   check(vis[0] > 120 && vis[1] && vis[2] && vis[3] > 50, `details open beside a smaller photo (${vis})`);
   await page.screenshot({path: join(OUT, 'apt_info.png')}); await page.locator('#info-btn').tap();
   await page.locator('#act-dislike').tap(); await saved();
-  check(await score('B2') === '60' && await score('A1') === '0' && (await text('#apt-name')) === 'Alder · 80' && (await text('#banner')) === 'Floor plan rejected', 'Strong on one plan zeroes that plan only');
+  check(await score('B2') === '60' && await score('A1') === '0' && (await text('#apt-name')) === 'Alder · 60' && (await text('#banner')) === 'Floor plan rejected', 'Strong on one plan zeroes that plan only');
   check((await page.locator('#strip img').nth(1).getAttribute('class')).includes('strong') && (await text('#flash')) === 'A1 1 bed: 90 → 0', 'filmstrip and score change show');
   await page.screenshot({path: join(OUT, 'apt_2.png')});
   await page.locator('#act-dislike').tap(); await saved();
   check(marks.at(-1)[2] === 'normal' && await score('A1') === '90', 'the same button again: normal');
   await go(3); await page.locator('#act-weak').tap(); await saved();
-  check(await score('A1') === '63' && (await text('#apt-name')) === 'Alder · 56', 'Weak on the building lowers everything once');
+  check(await score('A1') === '63' && (await text('#apt-name')) === 'Alder · 63', 'Weak on the building lowers everything once');
   await page.keyboard.press('3'); await saved();
   check((await text('#banner')) === 'Building rejected' && (await text('#progress')).includes('1 unreviewed'), 'a rejected building drops out of the round');
   await page.keyboard.press('0'); await saved(); check(marks.at(-1)[2] === 'clear', 'key 0 clears');

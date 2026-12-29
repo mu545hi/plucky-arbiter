@@ -111,20 +111,19 @@ Photos load straight from Zillow.
 
 | Tab | Who writes it | What it holds |
 |---|---|---|
-| `RENTALS` | the search | one row per building; the scores are formulas |
-| `RENTALS_PLANS` | the search | one row per floor plan, scored on its own rent, size and photo marks |
-| `RENTALS_PHOTOS` | the search; this page adds photos and sets `Plan` | `Plan` is what a photo's marks count for: blank = the whole building, a Plan ID, or `?` = one plan, not known which |
+| `Units` | the search | one row per unit or floor plan, scored by formulas; `Building Key` matches the photos' Key, and `Unit ID` a photo's `Plan` |
+| `RENTALS_PHOTOS` | the search; this page adds photos and sets `Plan` | `Plan` is what a photo's marks count for: blank = the whole building, a Unit ID, or `?` = one plan, not known which |
 | `RENTALS_MARKS` | this page (append-only) | `Reviewer, Photo Key, Mark, At`; the last row for a photo wins |
 
 - Marks are like, normal, weak dislike and strong dislike. Tapping the middle of the photo cycles
   like → weak → strong → clear; keys `1` `2` `3` `0`. A strong dislike sets the Photo Term to 0 and a
   weak one to 0.7 (both set in the sheet's Criteria tab). The sheet does the maths; the page re-reads
   the scores after each save.
-- The line under the photo shows the building, its transit score, the room, and what the photo's marks
+- The line under the photo shows the building, its best unit's transit score, the room, and what the photo's marks
   count for. A strong dislike takes that plan's (or building's) other photos out of the round.
 - Marks on a `?` photo are kept but don't change a score until you choose a plan or the whole building.
 - **Add photos:** open a listing or building on Zillow in your own browser and run the "Zillow photos"
-  bookmark (type its name in the address bar). It reads the photo list the page has already loaded, or
+  bookmark (open it from the bookmarks list; Safari blocks it from the address bar). It reads the photo list the page has already loaded, or
   the open gallery, and shows a bar with **Send to photo review** and **Copy**. Send opens this page with
   the building chosen and the photos ready to check and add. The bookmark makes no requests of its own.
   Set it up from ⓘ → Add photos → Set up the bookmark. A photo Zillow lists under a named plan, or
