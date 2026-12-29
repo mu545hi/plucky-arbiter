@@ -97,6 +97,35 @@ photo rule** view shows only those. Dislike (2) accepts a flag; like or seen ove
 Tabs without "<R> Review" ticks (older workspaces) hide "picks only". Where the tab has a bare
 "Photo Review" column instead of "J Photo Review", J's notes go there.
 
+## Apartment mode
+
+Photo review for the apartment search. It uses its own Google Sheet and leaves the lodging sheet alone:
+
+```
+https://mu545hi.github.io/plucky-arbiter/?apartments=1
+```
+
+`index.html` signs you in, then loads `apartments.js`. Photos load straight from Zillow.
+
+| Tab | Who writes it | What it holds |
+|---|---|---|
+| `RENTALS` | the search | one row per building; the scores are formulas |
+| `RENTALS_PLANS` | the search | one row per floor plan, scored on its own rent, size and photo marks |
+| `RENTALS_PHOTOS` | the search; this page adds photos and sets `Plan` | `Plan` is what a photo's marks count for: blank = the whole building, a Plan ID, or `?` = one plan, not known which |
+| `RENTALS_MARKS` | this page (append-only) | `Reviewer, Photo Key, Mark, At`; the last row for a photo wins |
+
+- Marks are like, normal, weak dislike and strong dislike. A strong dislike sets the Photo Term to 0
+  and a weak one to 0.7 (both set in the sheet's Criteria tab). The sheet does the maths; the page
+  re-reads the scores after each save.
+- Marks on a `?` photo are kept but don't change a score until you choose a plan or the whole building.
+- **Add photos:** open a listing's gallery on Zillow, scroll to the end and tap a saved bookmark that
+  copies the photo links, then paste them. Setup is in the Add photos window. It only reads a page
+  you have open. A photo captioned with a plan's name ("B5 One Bedroom") is given that plan.
+- In the enlarged view: `1`–`4` mark, `←` `→` or swipe for the next photo.
+
+`node tests/apartments_page.test.mjs` checks it against a mocked Sheets API. `tests/photo_embed.html?u=<address>`
+shows whether a photo host allows its photos on another site.
+
 ## Use
 
 - Keys: `]` / `[` next / previous unreviewed, `→` / `←` photo, `↓` / `↑` listing, `1` like,

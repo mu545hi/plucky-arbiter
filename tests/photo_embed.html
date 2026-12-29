@@ -1,0 +1,10 @@
+<!doctype html><meta charset="utf-8"><title>Photo embed check</title>
+<!-- Can this site show a photo hosted elsewhere? Open with ?u=<photo address>. Used the way apartment mode loads photos. -->
+<p id="out">loading</p><img id="i" referrerpolicy="no-referrer" style="max-width:480px">
+<script>
+const i = document.getElementById('i'), o = document.getElementById('out');
+i.onload = () => { o.textContent = `loaded ${i.naturalWidth}x${i.naturalHeight}`; };
+i.onerror = () => { o.textContent = 'blocked'; };
+const u = new URLSearchParams(location.search).get('u') || '';
+if (/^https:\/\//.test(u)) i.src = u; else o.textContent = 'add ?u=<https photo address>';
+</script>
