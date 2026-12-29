@@ -151,12 +151,32 @@ try {
   await page.locator('#act-weak').tap(); await page.waitForFunction(() => /signed out/.test(document.getElementById('save').textContent));
   check(/sign-in expired/.test(asked) && await page.evaluate(() => JSON.parse(localStorage.getItem('pa_pending|RENTALS')).length) === 1, 'an expired sign-in keeps the mark');
 
-  const z = await ctx.newPage(); const says = []; z.on('dialog', d => { says.push(d.message()); d.accept(); });
-  await z.route('https://zillow.test/**', r => r.fulfill({contentType: 'text/html', body: `<img src="${url(9)}" alt="another home">
-    <dialog open>${[1, 2, 3].map(i => `<img src="${url(i)}" alt="A1 Studio">`).join('')}</dialog>`}));
-  await z.goto('https://zillow.test/'); await z.bringToFront();
-  await z.evaluate(c => { (0, eval)(decodeURIComponent(c.replace('javascript:', ''))); }, code); await z.waitForTimeout(200);
+  // The bookmark, on a stand-in Zillow page (real pages may be laid out differently)
+  mode = 'ok';
+  const cache = {k: {property: {zpid: 1, responsivePhotos: [1, 7].map(i => ({caption: '', url: url(i), mixedSources: {jpeg: [{url: url(i)}]}})),
+    building: {floorPlans: [{name: 'B2', photos: [{url: url(4)}, {url: url(9)}]}], photos: [{caption: 'Roof', url: url(8)}]}, nearbyHomes: [{photos: [{url: url(6)}]}]}}};
+  const html = (extra = '') => `<h1>5 Main St #2</h1><p>See all 7 photos</p><img src="${url(6)}" alt="another home">${extra}`;
+  const data = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({props: {searchPageState: {cat1: {searchResults: {listResults: [{carouselPhotos: [{url: url(6)}]}]}}}, gdpClientCache: JSON.stringify({...cache, pad: 'x'.repeat(400)})}})}</script>`;
+  let body = html(data);
+  await ctx.route('https://www.zillow.com/**', r => r.fulfill({contentType: 'text/html', body: `<meta name=viewport content="width=device-width">${body}`}));
+  const run = async () => { const z = await ctx.newPage(); z.on('pageerror', e => { console.log('  zillow page error:', e.message); failed++; }); z.on('request', r => { if (!/zillow\.com|photos\.zillowstatic/.test(r.url())) sent.push(r.url()); });
+    await z.goto('https://www.zillow.com/homedetails/5-Main-St/1_zpid/'); await z.evaluate(c => { (0, eval)(decodeURIComponent(c.replace('javascript:', ''))); }, code); return z; };
+  const sent = [];
+  let z = await run(); const barText = await z.locator('#pa-bar').innerText();
+  check(barText.startsWith('5 photos found of 7.') && !barText.includes('For the rest'), `reads the page’s own data, not nearby homes: ${barText.split('\n')[0]}`);
+  await z.screenshot({path: join(OUT, 'apt_bar.png')}); check(!sent.length, 'the bookmark sends nothing by itself');
+  await z.locator('#pa-bar button', {hasText: 'Copy'}).tap(); await z.waitForTimeout(100);
   const copied = await z.evaluate(() => navigator.clipboard.readText());
-  check(says[0] === '3 photos copied. Paste them into the photo review page.' && copied === [1, 2, 3].map(i => `${id(i)}\tA1 Studio`).join('\n'), 'the bookmark copies only the open gallery');
+  check(copied === ['page\t/homedetails/5-Main-St/1_zpid/\t5 Main St #2', `${id(1)}\t`, `${id(7)}\t`, `${id(4)}\tB2`, `${id(9)}\tB2`, `${id(8)}\tRoof`].join('\n'), 'copies IDs with captions and plan names');
+  const [r] = await Promise.all([ctx.waitForEvent('page'), z.locator('#pa-bar button', {hasText: 'Send'}).tap()]);
+  await r.waitForSelector('#auth-screen.visible, #apt-add[open]');
+  if (await r.locator('#auth-screen.visible').count()) { await r.evaluate(() => sessionStorage.setItem('pa_token', JSON.stringify({t: 'x', expires: Date.now() + 36e5}))); await r.reload(); }
+  await r.waitForSelector('#apt-add[open]');
+  check(await r.locator('#apt-home').inputValue() === 'zil:1' && (await r.locator('#apt-found').innerText()).startsWith('3 new photos, 2 already added') && !r.url().includes('#'), 'Send opens Add photos with the building chosen, even after signing in');
+  await r.locator('#apt-go').tap(); await r.waitForFunction(() => !document.getElementById('apt-add').open);
+  check(photos.at(-2)[12] === 'b' && photos.at(-2)[1] === id(9), 'a photo listed under a plan goes to that plan'); await r.close();
+  body = html(`<dialog open>${[1, 2, 3].map(i => `<img src="${url(i)}" alt="A1 Studio">`).join('')}</dialog>`);
+  z = await run(); check((await z.locator('dialog #pa-bar').innerText()).startsWith('3 photos found of 7. For the rest'), 'without page data: reads the open gallery and says what’s missing');
+  body = '<h1>x</h1>'; z = await run(); check((await z.locator('#pa-bar').innerText()).startsWith('No photos found'), 'no photos: says so');
 } finally { await browser.close(); }
 console.log(failed ? `${failed} FAILED` : 'all passed'); process.exit(failed ? 1 : 0);

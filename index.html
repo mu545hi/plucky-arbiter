@@ -1823,12 +1823,16 @@ function pickReviewer() {
   const authed = handleAuth();
   PARAMS = new URLSearchParams(location.search);
   const apartments = PARAMS.get('apartments') === '1';   // the same screen on another sheet: see apartments.js
+  if (apartments && location.hash.startsWith('#photos=')) {   // sent by the bookmark: keep them through a sign-in
+    try { localStorage.setItem('pa_apt_incoming', decodeURIComponent(location.hash.slice(8))); } catch (e) {}
+    history.replaceState(null, '', location.pathname + location.search);
+  }
   TAB = apartments ? 'RENTALS' : PARAMS.get('tab') || '';
   if (!TAB) return show('tab-screen');
   if (!authed) return show('auth-screen');
   if (apartments) {
     loading('Loading…');
-    try { await new Promise((ok, no) => document.body.appendChild(Object.assign(document.createElement('script'), {src: 'apartments.js?v=2', onload: ok, onerror: no}))); }
+    try { await new Promise((ok, no) => document.body.appendChild(Object.assign(document.createElement('script'), {src: 'apartments.js?v=3', onload: ok, onerror: no}))); }
     catch (e) { return loading('Couldn’t load apartments.js'); }
   }
   loadPending();
@@ -1872,6 +1876,7 @@ function pickReviewer() {
   document.addEventListener('visibilitychange', () => {   // leaving the page (phone): save now
     if (document.visibilityState === 'hidden') { saveMarks(); saveCmp(); if (scoreState === 'sheet: pending') writeScores(); }
   });
+  if (apartments) window.aptReady();
   if (pending.length) queueSave(true);   // marks left from before a sign-in
   if (cmpPending.length) queueCmpSave(true);
 })();
